@@ -1,0 +1,100 @@
+/// Short sounds made from nothing, and `.wav` files, played by the system.
+namespace bloodplay
+
+priv const RATE: u64 = 22050
+
+/// One voice: a wave that slides from one pitch to another, or noise.
+priv struct Voice { from: f32, to: f32, seconds: f32, noise: f32 = 0.0, square: bool = false, at: f32 = 0.0 }
+
+priv fn voices_of(name: str) -> Option<Vec<Voice>> {
+    .Some(match name {
+        "jump" => [Voice { from: 260.0, to: 620.0, seconds: 0.16, square: true }]
+        "hit" => [Voice { from: 180.0, to: 60.0, seconds: 0.14, noise: 0.5 }]
+        "coin" => [Voice { from: 988.0, to: 988.0, seconds: 0.08, square: true }, Voice { from: 1319.0, to: 1319.0, seconds: 0.28, square: true, at: 0.08 }]
+        "shoot" => [Voice { from: 900.0, to: 120.0, seconds: 0.16, noise: 0.25, square: true }]
+        "explode" => [Voice { from: 120.0, to: 30.0, seconds: 0.6, noise: 0.85 }]
+        "click" => [Voice { from: 700.0, to: 500.0, seconds: 0.04, square: true }]
+        "win" => [Voice { from: 523.0, to: 523.0, seconds: 0.14 }, Voice { from: 659.0, to: 659.0, seconds: 0.14, at: 0.13 }, Voice { from: 784.0, to: 784.0, seconds: 0.14, at: 0.26 }, Voice { from: 1047.0, to: 1047.0, seconds: 0.45, at: 0.39 }]
+        "lose" => [Voice { from: 392.0, to: 370.0, seconds: 0.2 }, Voice { from: 311.0, to: 294.0, seconds: 0.2, at: 0.2 }, Voice { from: 233.0, to: 160.0, seconds: 0.5, at: 0.4 }]
+        _ => return .None
+    })
+}
+
+/// A sound as a `.wav` file, or `.None` if there is none of that name.
+@overflow(wrap)
+pub fn wav_of(name: str) -> Option<Vec<u8>> {
+    let .Some(voices) = voices_of(name) else { return .None }
+    let length: f32 = 0.0
+    for v in voices { length = std.f32.max(length, v.at + v.seconds) }
+    let samples: Vec<f32> = Vec.filled((length * RATE.to_f32()).to_u64() + 1, 0.0f32)
+    let random: u32 = 0x2545_F491
+    for v in voices {
+        let (start, count) = ((v.at * RATE.to_f32()).to_u64(), (v.seconds * RATE.to_f32()).to_u64())
+        let phase: f32 = 0.0
+        for i in 0..count {
+            let t = i.to_f32() / count.to_f32()
+            phase += (v.from + (v.to - v.from) * t) / RATE.to_f32()
+            random = random ^ (random << 13)
+            random = random ^ (random >> 17)
+            random = random ^ (random << 5)
+            let wave = if v.square { if std.f32.fract(phase) < 0.5 { 0.45f32 } else { -0.45f32 } } else { std.f32.sin(phase * std.f32.TAU) }
+            let hiss = (random >> 16).to_f32() / 32768.0 - 1.0
+            let loud = std.f32.min(i.to_f32() / 60.0, 1.0) * (1.0 - t) * (1.0 - t)
+            if start + i < samples.len() { samples[start + i] += (wave * (1.0 - v.noise) + hiss * v.noise) * loud * 0.5 }
+        }
+    }
+    let out: Vec<u8> = []
+    let size = samples.len().to_u32() * 2
+    push_text(mut out, "RIFF")
+    push_u32(mut out, 36 + size)
+    push_text(mut out, "WAVEfmt ")
+    push_u32(mut out, 16)
+    push_u32(mut out, 0x0001_0001)
+    push_u32(mut out, RATE.to_u32())
+    push_u32(mut out, RATE.to_u32() * 2)
+    push_u32(mut out, 0x0010_0002)
+    push_text(mut out, "data")
+    push_u32(mut out, size)
+    for s in samples {
+        let v = (std.f32.clamp(s, -1.0, 1.0) * 32767.0).to_i32() + 65536
+        out.push((v & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+    }
+    .Some(move out)
+}
+priv fn push_text(mut out: Vec<u8>, s: str) { for b in std.bytes.of_str(s) { out.push(b) } }
+priv fn push_u32(mut out: Vec<u8>, x: u32) { for i in 0..4u32 { out.push(((x >> (i * 8)) & 255).to_u8()) } }
+
+/// Plays what the scripts asked for. Without a player on the system, games are silent.
+fn play_sounds(mut p: Project, folder: str, mut made: Vec<str>) needs { Files } {
+    let asked = std.mem.replace(mut p.sim.sounds, [])
+    let done: Vec<str> = []
+    for s in asked {
+        // The same sound many times in one tick is only louder.
+        if done.contains(s.name) || done.len() >= 6 { continue }
+        done.push(s.name.clone())
+        let path = "$folder/${s.name}.wav"
+        if s.name.ends_with(".wav") {
+            if !safe_path(s.name) { continue }
+            path = "${p.root}/${s.name}"
+        } else if !made.contains(s.name) {
+            let .Some(wav) = wav_of(s.name) else {
+                p.sim.fault("there is no sound \"${s.name}\"")
+                continue
+            }
+            try { std.sys.Fs.make_dir_all(folder)?; std.sys.Fs.write(path, wav)? } catch { _ => continue }
+            made.push(s.name.clone())
+        }
+        run_apart(if std.os.target() is .MacOs { "afplay -v \"$2\" \"$1\"" } else { "aplay -q \"$1\"" }, [path, "${s.volume}"])
+    }
+}
+
+/// Runs a line of shell without waiting for it. What it works on are arguments, `$1` and so on, so nothing in them is run.
+fn run_apart(line: str, args: [str]) needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    for a in ["-c", "{ $line; } >/dev/null 2>&1 &", "bloodplay"] { std.sys.arg(mut c, a) }
+    for a in args { std.sys.arg(mut c, a) }
+    c.stdout = .Null
+    c.stderr = .Null
+    let _ = try { std.sys.Process.run_status(c)? }
+}

@@ -1,0 +1,194 @@
+/// The one table of entity properties. Scene files, Lua, the inspector, the MCP tools and the docs all read it, so a
+/// property added here (and in `Entity.get`/`Entity.set`) shows up everywhere at once.
+namespace engine
+
+/// A property value, as it crosses JSON, Lua and the tools.
+@derive(Eq)
+pub enum Val {
+    Num(f64)
+    Bool(bool)
+    Text(str)
+    Vec3(f32, f32, f32)
+}
+
+@derive(Copy, Eq)
+pub enum PropKind { Num, Bool, Text, Vec3, Color, Choice }
+
+pub struct Prop {
+    pub name: str
+    pub kind: PropKind
+    pub group: str
+    pub doc: str
+    /// The words a `Choice` takes.
+    pub choices: Vec<str> = []
+}
+
+/// Why a value was refused, in words that say what to write instead.
+pub struct Error { pub message: str }
+
+pub fn Error.text(e: Error) -> str { e.message.clone() }
+
+pub const SHAPES: [str; 9] = ["none", "box", "sphere", "capsule", "cylinder", "cone", "plane", "sprite", "mesh"]
+pub const BODIES: [str; 5] = ["none", "static", "dynamic", "kinematic", "trigger"]
+pub const CAMERAS: [str; 3] = ["none", "persp", "ortho"]
+pub const LOCKS: [str; 3] = ["none", "rot", "2d"]
+
+priv fn prop(name: str, kind: PropKind, group: str, doc: str) -> Prop {
+    Prop { name: name.clone(), kind, group: group.clone(), doc: doc.clone() }
+}
+priv fn choice(name: str, group: str, words: [str], doc: str) -> Prop {
+    Prop { name: name.clone(), kind: .Choice, group: group.clone(), doc: doc.clone(), choices: [w.clone() for w in words] }
+}
+
+/// Every saved property, in the order that files and the inspector use.
+pub fn entity_props() -> Vec<Prop> {
+    [
+        prop("name", .Text, "entity", "Unique id used by find(), parent and the tools"),
+        prop("tags", .Text, "entity", "Words separated by spaces, for all(\"tag\")"),
+        prop("parent", .Text, "entity", "Name of the entity whose transform this one follows"),
+        prop("visible", .Bool, "entity", "Draw it"),
+        prop("pos", .Vec3, "transform", "Position [x, y, z] in meters. +Y is up, -Z is forward"),
+        prop("rot", .Vec3, "transform", "Rotation in degrees [pitch, yaw, roll]"),
+        prop("scale", .Vec3, "transform", "Size in meters for the built-in shapes"),
+        choice("shape", "look", SHAPES, "What to draw and collide with. sprite is a flat picture facing +Z"),
+        prop("mesh", .Text, "look", "Path of an .obj file, for shape mesh"),
+        prop("color", .Color, "look", "#rrggbb"),
+        prop("alpha", .Num, "look", "0 clear to 1 solid"),
+        prop("metal", .Num, "look", "0 plastic to 1 metal"),
+        prop("rough", .Num, "look", "0 mirror to 1 chalk"),
+        prop("glow", .Num, "look", "Light given off by the surface. Above 1 blooms"),
+        prop("unlit", .Bool, "look", "Ignore lights and shadows"),
+        prop("texture", .Text, "look", "Path of a .png or .jpg"),
+        prop("tile", .Num, "look", "How often the texture repeats"),
+        choice("body", "physics", BODIES, "none, static (walls), dynamic (falls), kinematic (moved by scripts), trigger (only reports hits)"),
+        prop("density", .Num, "physics", "Mass per cubic meter, relative to 1"),
+        prop("friction", .Num, "physics", "0 ice to 1 rubber"),
+        prop("bounce", .Num, "physics", "0 dead to 1 perfect bounce"),
+        prop("damping", .Num, "physics", "Slows movement over time"),
+        prop("gravity", .Num, "physics", "Multiplies the scene gravity"),
+        choice("lock", "physics", LOCKS, "rot keeps it upright; 2d keeps it upright and in its Z plane"),
+        prop("light", .Num, "light", "Point light strength. 0 is off"),
+        prop("range", .Num, "light", "Reach of the light in meters"),
+        choice("camera", "camera", CAMERAS, "The first visible entity with a camera is the view"),
+        prop("fov", .Num, "camera", "Degrees for persp, view height in meters for ortho"),
+        prop("script", .Text, "logic", "Path of a .lua file"),
+    ]
+}
+
+/// Every scene-wide setting.
+pub fn setting_props() -> Vec<Prop> {
+    [
+        prop("gravity", .Vec3, "world", "Acceleration in m/s^2"),
+        prop("sun", .Vec3, "light", "Direction the sunlight comes from"),
+        prop("sun_color", .Color, "light", "#rrggbb"),
+        prop("sun_power", .Num, "light", "Strength of the sun. 0 is off"),
+        prop("ambient", .Num, "light", "Strength of the light from the sky"),
+        prop("sky_top", .Color, "sky", "Sky color overhead"),
+        prop("sky_bottom", .Color, "sky", "Sky color at the horizon, and of the fog"),
+        prop("fog", .Num, "sky", "Fog per meter. 0 is off, 0.02 is thick"),
+        prop("bloom", .Num, "post", "Glow around bright things"),
+        prop("exposure", .Num, "post", "Overall brightness"),
+    ]
+}
+
+/// `pos, rot, ...`, for error messages.
+pub fn prop_names(props: [Prop]) -> str {
+    let out = ""
+    for p in props {
+        if !out.is_empty() { out.push(", ") }
+        out.push(p.name)
+    }
+    out
+}
+
+pub fn Val.type_name(v: Val) -> str {
+    match v { .Num(_) => "a number", .Bool(_) => "true/false", .Text(_) => "text", .Vec3(_, _, _) => "[x, y, z]" }
+}
+
+priv fn wrong(name: str, wants: str, got: Val) -> Error { Error { message: "$name must be $wants, not ${got.type_name()}" } }
+
+fn want_num(name: str, v: Val) -> f32 fails { Error } {
+    let .Num(n) = v else { fail wrong(name, "a number", v) }
+    if !std.f64.is_finite(n) { fail Error { message: "$name must be a finite number" } }
+    n.to_f32()
+}
+fn want_bool(name: str, v: Val) -> bool fails { Error } {
+    let .Bool(b) = v else { fail wrong(name, "true or false", v) }
+    b
+}
+fn want_text(name: str, v: Val) -> str fails { Error } {
+    let .Text(s) = v else { fail wrong(name, "text", v) }
+    s.clone()
+}
+/// A single number stands for all three axes.
+fn want_vec3(name: str, v: Val) -> math.Vec3 fails { Error } {
+    let out = match v {
+        .Vec3(x, y, z) => math.Vec3.new(x, y, z)
+        .Num(n) => math.Vec3.splat(n.to_f32())
+        _ => fail wrong(name, "[x, y, z]", v)
+    }
+    if !out.is_finite() { fail Error { message: "$name must be finite numbers" } }
+    out
+}
+fn want_choice(name: str, words: [str], v: Val) -> u8 fails { Error } {
+    let s = want_text(name, v)?
+    for i in 0..words.len() { if words[i] == s { return i.to_u8() } }
+    let all = ""
+    for w in words {
+        if !all.is_empty() { all.push(", ") }
+        all.push(w)
+    }
+    fail Error { message: "$name cannot be \"$s\". Use one of: $all" }
+}
+fn want_color(name: str, v: Val) -> math.Vec3 fails { Error } {
+    match v {
+        .Vec3(r, g, b) => math.Vec3.new(r, g, b)
+        .Text(s) => {
+            let .Some(c) = parse_color(s) else { fail Error { message: "$name must be a color like \"#ff8800\", not \"$s\"" } }
+            c
+        }
+        _ => fail wrong(name, "a color like \"#ff8800\"", v)
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// `#rrggbb` or `#rgb`, as sRGB from 0 to 1.
+pub fn parse_color(s: str) -> Option<math.Vec3> {
+    let b: [u8] = s
+    if b.len() != 7 && b.len() != 4 || b[0] != '#' { return .None }
+    let c: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let n: u32 = 0
+        if b.len() == 7 {
+            let .Some(hi) = hex_digit(b[1 + i * 2]) else { return .None }
+            let .Some(lo) = hex_digit(b[2 + i * 2]) else { return .None }
+            n = hi * 16 + lo
+        } else {
+            let .Some(d) = hex_digit(b[1 + i]) else { return .None }
+            n = d * 17
+        }
+        c[i] = n.to_f32() / 255.0
+    }
+    .Some(math.Vec3.new(c[0], c[1], c[2]))
+}
+
+pub fn color_text(c: math.Vec3) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = "#"
+    for x in [c.x, c.y, c.z] {
+        let n = (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u64()
+        out.push_byte(digits[n / 16])
+        out.push_byte(digits[n % 16])
+    }
+    out
+}
+
+/// sRGB to the linear light that shading works in.
+pub fn to_linear(c: math.Vec3) -> math.Vec3 { math.Vec3.new(linear1(c.x), linear1(c.y), linear1(c.z)) }
+priv fn linear1(x: f32) -> f32 { if x <= 0.04045 { std.f32.max(x, 0.0) / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }

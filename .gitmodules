@@ -1,0 +1,4 @@
+[submodule "vendor/bgpu"]
+	path = vendor/bgpu
+	url = https://github.com/Joseluk/bgpu.git
+	shallow = true

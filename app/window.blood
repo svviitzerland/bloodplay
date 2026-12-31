@@ -1,0 +1,140 @@
+/// Games and the editor in a window.
+namespace bloodplay
+
+/// The name that scripts use for a key.
+priv fn key_name(k: bgpu_window.Key) -> str {
+    match k {
+        .Escape => "escape", .Enter => "enter", .Space => "space", .Tab => "tab", .Backspace => "backspace"
+        .Left => "left", .Right => "right", .Up => "up", .Down => "down", .Shift => "shift", .Control => "ctrl", .Alt => "alt"
+        .Char(c) => std.text.from_utf8_slice([if c >= 'A' && c <= 'Z' { c + 32 } else { c }]) ?? ""
+        // The few others that names and numbers are written with.
+        .Other(code) => if std.os.target() is .MacOs {
+            match code { 27 => "-", 24 => "=", 47 => ".", 43 => ",", 44 => "/", 41 => ";", 117 => "delete", _ => "other$code" }
+        } else {
+            match code { 0x2D | 0xBD => "-", 0x3D | 0xBB => "=", 0x2E | 0xBE => ".", 0x2C | 0xBC => ",", 0x2F | 0xBF => "/", 0xFFFF => "delete", _ => "other$code" }
+        }
+    }
+}
+
+fn window(root: str, edits: bool, scene: str) needs { Files } fails { Problem } {
+    let p = Project.open(root, scene)?
+    let tools = Tools.open(mut p)?
+    if !edits {
+        p.sim.free_cam = .None
+        p.sim.grid = false
+        p.play()
+    }
+    try { run_window(mut p, mut tools, edits)? } catch {
+        bgpu.Error { message, .. } => fail Problem { message: "there is no graphics device: $message" }
+        bgpu_window.Error { message } => fail Problem { message: "there is no window: $message" }
+    }
+    if edits {
+        p.stop()
+        p.save()?
+    }
+}
+
+priv fn run_window(mut p: Project, mut tools: Tools, edits: bool) needs { Files } fails { bgpu.Error, bgpu_window.Error } {
+    let whole = std.sys.Fs.resolve(p.root) ?? p.root.clone()
+    let name = ""
+    for part in whole.split("/") { if !part.is_empty() { name = part.clone() } }
+    let title = if edits { "$name - Bloodplay" } else { name }
+    let w = bgpu_window.Window.open(title: title, width: 1600, height: 900)?
+    defer w.close()
+    let instance = bgpu.Instance.from_env(w.handle().display)
+    defer instance.close()
+    let surface = instance.create_surface(w.handle())?
+    defer surface.close()
+    let adapter = instance.request_adapter_from_env(.Some(surface))?
+    defer adapter.close()
+    let d = adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))?
+    defer d.close()
+    let (width, height) = w.size()
+    let .Some(config) = surface.get_default_config(adapter, width, height) else { fail bgpu_window.Error { message: "the adapter cannot show anything in it" } }
+    // Shaders make the colors ready for the screen themselves.
+    let format = config.format.remove_srgb_suffix()
+    config.view_formats = [format]
+    surface.configure(d, config)
+    let r = render.Renderer.new(d, format, p.root)
+
+    let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bloodplay-sounds-${std.sys.Process.pid()}"
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    let made: Vec<str> = []
+    let printed: u64 = 0
+    let told: Vec<str> = []
+    let last = std.sys.Clock.now()
+    let looked = last
+    let owed: u64 = 0
+    let tick_ns: u64 = 16_666_667
+    while w.is_open() {
+        let scale = engine.UI_HEIGHT / config.height.to_f32()
+        while w.next_event() is .Some(e) {
+            match e {
+                .Resized { width, height } => {
+                    config.width = std.num.max(width, 1)
+                    config.height = std.num.max(height, 1)
+                    surface.configure(d, config)
+                }
+                .Key { key, pressed } => p.sim.input.key(key_name(key), pressed)
+                .MouseMoved { x, y } => p.sim.input.point(x * scale, y * scale)
+                .MouseMotion { dx, dy } => p.sim.input.push(dx * scale, dy * scale)
+                .MouseButton { button, pressed } => p.sim.input.key(match button { .Left => "mouse1", .Right => "mouse2", .Middle => "mouse3" }, pressed)
+                .Scrolled(lines) => p.sim.input.wheel += lines
+                .CloseRequested => {}
+            }
+        }
+        p.sim.aspect = config.width.to_f32() / config.height.to_f32()
+
+        let now = std.sys.Clock.now()
+        // After a long stop the game goes on from where it was, instead of rushing after the clock.
+        owed = std.num.min(owed + (now - last), tick_ns * 5)
+        last = now
+        while owed >= tick_ns {
+            owed -= tick_ns
+            let ends = p.tick()
+            if edits { tools.turn(mut p) }
+            p.sim.end_tick()
+            let left: Vec<(str, str)> = []
+            for c in p.sim.commands {
+                if c.0 == "mouse" { let _ = w.hold_mouse(c.1 == "lock") } else { left.push((c.0.clone(), c.1.clone())) }
+            }
+            p.sim.commands = move left
+            if ends {
+                if !edits { return }
+                p.stop()
+            }
+        }
+        play_sounds(mut p, folder, mut made)
+
+        // Files are looked at 4 times a second. What the editor changed goes to disk as often.
+        if now - looked > 250_000_000 {
+            looked = now
+            if edits {
+                if !p.sim.input.down.contains("mouse1") { try { p.save()? } catch { Problem { message } => p.sim.fault(message) } }
+                tools.look(mut p)
+            }
+            let _ = p.look()
+            for path in p.changed { r.forget(path) }
+            p.changed.clear()
+            for x in r.problems { p.sim.fault(x) }
+            if p.sim.log.len() < printed { printed = 0 }
+            for i in printed..p.sim.log.len() { print(p.sim.log[i]) }
+            printed = p.sim.log.len()
+            for x in p.problems() {
+                if told.contains(x) { continue }
+                std.sys.Stdio.eprintln("wrong  $x")
+                told.push(x.clone())
+            }
+        }
+
+        let frame = try { surface.get_current_texture(d)? } catch { why => {
+            if why is .Lost | .Validation { fail bgpu_window.Error { message: "there is no picture to draw on: $why" } }
+            if why is .Outdated { surface.configure(d, config) }
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        } }
+        let onto = d.create_view(frame.texture(), .{ format: .Some(format) })
+        r.draw(d, p.sim.frame(), onto, config.width, config.height)
+        frame.present(surface, d)
+    }
+}

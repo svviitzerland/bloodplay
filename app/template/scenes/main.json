@@ -1,0 +1,18 @@
+{
+  "settings": { "sky_top": "#5a7fc0", "sky_bottom": "#f0dfe0", "sun": [0.6, 0.8, 0.45], "sun_color": "#fff0e0", "ambient": 0.75, "fog": 0.004 },
+  "entities": [
+    { "name": "camera", "pos": [0, 6, 12], "rot": [-22, 0, 0], "camera": "persp", "script": "scripts/camera.lua" },
+    { "name": "hero", "tags": "hero", "pos": [0, 1.2, 4], "scale": [0.8, 0.9, 0.8], "shape": "capsule", "color": "#d3203a", "rough": 0.35, "body": "dynamic", "friction": 0, "lock": "rot", "script": "scripts/hero.lua", "vars": { "speed": 7, "jump": 9 } },
+    { "name": "ground", "shape": "box", "pos": [0, -0.5, 0], "scale": [24, 1, 24], "color": "#b9b4b6", "body": "static" },
+    { "name": "step 1", "shape": "box", "pos": [-5, 0.5, -2], "scale": [3, 1, 3], "color": "#e6b8a8", "body": "static" },
+    { "name": "step 2", "shape": "box", "pos": [-1, 1.2, -5], "scale": [3, 2.4, 3], "color": "#e0a090", "body": "static" },
+    { "name": "step 3", "shape": "box", "pos": [4, 1.8, -6], "scale": [3, 3.6, 3], "color": "#d98876", "body": "static" },
+    { "name": "drop 1", "tags": "drop", "shape": "sphere", "pos": [-5, 1.8, -2], "scale": [0.6, 0.6, 0.6], "color": "#ff2440", "glow": 2.5, "body": "trigger", "script": "scripts/drop.lua" },
+    { "name": "drop 2", "tags": "drop", "shape": "sphere", "pos": [-1, 3.2, -5], "scale": [0.6, 0.6, 0.6], "color": "#ff2440", "glow": 2.5, "body": "trigger", "script": "scripts/drop.lua" },
+    { "name": "drop 3", "tags": "drop", "shape": "sphere", "pos": [4, 4.4, -6], "scale": [0.6, 0.6, 0.6], "color": "#ff2440", "glow": 2.5, "body": "trigger", "script": "scripts/drop.lua" },
+    { "name": "drop 4", "tags": "drop", "shape": "sphere", "pos": [6, 0.8, 3], "scale": [0.6, 0.6, 0.6], "color": "#ff2440", "glow": 2.5, "body": "trigger", "script": "scripts/drop.lua" },
+    { "name": "crate 1", "shape": "box", "pos": [3, 0.5, 0], "color": "#c98f4e", "body": "dynamic" },
+    { "name": "crate 2", "shape": "box", "pos": [3.2, 1.5, 0], "rot": [0, 20, 0], "color": "#c98f4e", "body": "dynamic" },
+    { "name": "lamp", "pos": [-6, 3, 4], "shape": "sphere", "scale": [0.3, 0.3, 0.3], "color": "#ffb070", "glow": 4, "light": 5, "range": 12 }
+  ]
+}

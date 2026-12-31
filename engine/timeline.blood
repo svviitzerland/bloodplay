@@ -1,0 +1,211 @@
+/// Keys over time, for films and cutscenes. Any property of an entity can have them.
+namespace engine
+
+/// How a value gets to the next key.
+pub const EASES: [str; 3] = ["smooth", "linear", "hold"]
+/// Tracks that belong to no entity: the camera to look through, a line of text, darkness from 0 to 1, a sound, and a global Lua function.
+pub const SCENE_TRACKS: [str; 5] = ["cut", "caption", "fade", "sound", "call"]
+
+pub struct Key { pub at: f64, pub value: Val, pub ease: u8 = 0 }
+/// `entity` is empty for the tracks of the scene.
+pub struct Track { pub entity: str, pub prop: str, pub keys: Vec<Key> = [] }
+pub struct Timeline {
+    pub length: f64 = 0.0
+    /// Starts with the scene. If not, a script starts it with `cutscene()`.
+    pub auto: bool = true
+    pub loops: bool = false
+    pub tracks: Vec<Track> = []
+}
+
+priv fn blend(a: Val, b: Val, t: f64) -> Val {
+    match a {
+        .Num(x) => if b is .Num(y) { .Num(x + (y - x) * t) } else { a.clone() }
+        .Vec3(x, y, z) => if b is .Vec3(p, q, r) {
+            let k = t.to_f32()
+            .Vec3(x + (p - x) * k, y + (q - y) * k, z + (r - z) * k)
+        } else { a.clone() }
+        .Text(x) => {
+            let .Text(y) = b else { return a.clone() }
+            let (.Some(p), .Some(q)) = (parse_color(x), parse_color(y)) else { return a.clone() }
+            .Text(color_text(p.add(q.sub(p).scale(t.to_f32()))))
+        }
+        .Bool(_) => a.clone()
+    }
+}
+
+/// The value at a time: the first key before it starts, the last after it ends.
+pub fn Track.sample(t: Track, at: f64) -> Option<Val> {
+    if t.keys.is_empty() { return .None }
+    let i: u64 = 0
+    while i + 1 < t.keys.len() && t.keys[i + 1].at <= at { i += 1 }
+    let a: view Key = t.keys[i]
+    if i + 1 >= t.keys.len() || at <= a.at || a.ease == 2 { return .Some(a.value.clone()) }
+    let b: view Key = t.keys[i + 1]
+    let k = (at - a.at) / (b.at - a.at)
+    .Some(blend(a.value, b.value, if a.ease == 0 { k * k * (3.0 - 2.0 * k) } else { k }))
+}
+
+/// Puts a key at a time, instead of one that is there.
+pub fn Track.put(mut t: Track, at: f64, move value: Val, ease: u8 = 0) {
+    t.keys.retain { k => std.f64.abs(k.at - at) > 0.001 }
+    let i: u64 = 0
+    while i < t.keys.len() && t.keys[i].at < at { i += 1 }
+    t.keys.insert(i, Key { at, value: move value, ease }) ?? ()
+}
+
+pub fn Timeline.find(t: Timeline, entity: str, prop: str) -> Option<u64> {
+    for i in 0..t.tracks.len() { if t.tracks[i].entity == entity && t.tracks[i].prop == prop { return .Some(i) } }
+    .None
+}
+
+/// Whether an entity may have keys for this property, and they may have this value.
+priv fn try_key(entity: str, prop: str, v: Val) fails { Error } {
+    if !entity.is_empty() {
+        if prop == "name" || prop == "parent" || prop == "script" { fail Error { message: "$prop cannot have keys" } }
+        let e = Entity {}
+        e.set(prop, v)?
+        return
+    }
+    for i in 0..SCENE_TRACKS.len() {
+        if SCENE_TRACKS[i] != prop { continue }
+        if prop == "fade" { let _ = want_num(prop, v)? } else { let _ = want_text(prop, v)? }
+        return
+    }
+    fail Error { message: "a track without an entity is one of cut, caption, fade, sound, call, not \"$prop\"" }
+}
+
+/// Adds or moves a key, and makes the track if there is none. The timeline grows to hold it.
+pub fn Timeline.key(mut t: Timeline, entity: str, prop: str, at: f64, v: Val, ease: u8 = 0) fails { Error } {
+    if !(at >= 0.0 && at < 36000.0) { fail Error { message: "a key must be at 0 seconds or later" } }
+    try_key(entity, prop, v)?
+    let i = t.find(entity, prop) ?? t.tracks.len()
+    if i == t.tracks.len() { t.tracks.push(Track { entity: entity.clone(), prop: prop.clone() }) }
+    t.tracks[i].put(at, v.clone(), ease)
+    t.length = std.f64.max(t.length, at)
+}
+
+/// Takes away the key at a time, and the track with its last key.
+pub fn Timeline.unkey(mut t: Timeline, entity: str, prop: str, at: f64) {
+    let .Some(i) = t.find(entity, prop) else { return }
+    t.tracks[i].keys.retain { k => std.f64.abs(k.at - at) > 0.001 }
+    t.tracks.retain { x => !x.keys.is_empty() }
+}
+
+/// Takes a timeline from JSON. Tracks replace those of the same entity and property; one without keys goes away.
+pub fn Timeline.apply_json(mut t: Timeline, v: std.json.Value) fails { Error } {
+    let .Object { keys, values } = v else { fail Error { message: "timeline must be an object like {\"length\": 10, \"tracks\": [..]}" } }
+    let length = t.length
+    for i in 0..keys.len() {
+        match keys[i] {
+            "length" => length = want_num("length", val_of_json("length", values[i])?)?.to_f64()
+            "auto" => t.auto = want_bool("auto", val_of_json("auto", values[i])?)?
+            "loop" => t.loops = want_bool("loop", val_of_json("loop", values[i])?)?
+            "tracks" => {
+                let .List { items } = values[i] else { fail Error { message: "tracks must be a list" } }
+                for j in 0..items.len() { t.track_of_json(items[j])? }
+            }
+            _ => fail Error { message: "a timeline has length, auto, loop and tracks, not \"${keys[i]}\"" }
+        }
+    }
+    t.length = std.f64.max(length, 0.0)
+}
+
+priv fn Timeline.track_of_json(mut t: Timeline, v: std.json.Value) fails { Error } {
+    let .Object { keys, values } = v else { fail Error { message: "a track must be an object like {\"entity\": \"camera\", \"prop\": \"pos\", \"keys\": [[0, [0, 2, 8]], [3, [5, 2, 8]]]}" } }
+    let (entity, prop, list): (str, str, Option<u64>) = ("", "", .None)
+    for i in 0..keys.len() {
+        match keys[i] {
+            "entity" => entity = want_text("entity", val_of_json("entity", values[i])?)?
+            "prop" => prop = want_text("prop", val_of_json("prop", values[i])?)?
+            "keys" => list = .Some(i)
+            _ => fail Error { message: "a track has entity, prop and keys, not \"${keys[i]}\"" }
+        }
+    }
+    let who = if entity.is_empty() { "track $prop" } else { "track $entity.$prop" }
+    let .Some(at) = list else { fail Error { message: "$who has no keys" } }
+    let .List { items } = values[at] else { fail Error { message: "$who: keys must be a list like [[0, 1], [2.5, 3, \"linear\"]]" } }
+    t.tracks.retain { x => x.entity != entity || x.prop != prop }
+    for i in 0..items.len() {
+        let .List { items: parts } = items[i] else { fail Error { message: "$who: a key looks like [seconds, value] or [seconds, value, \"linear\"]" } }
+        if parts.len() < 2 || parts.len() > 3 { fail Error { message: "$who: a key looks like [seconds, value] or [seconds, value, \"linear\"]" } }
+        try {
+            let ease = if parts.len() == 3 { want_choice("ease", EASES, val_of_json("ease", parts[2])?)? } else { 0 }
+            t.key(entity, prop, want_num("time", val_of_json("time", parts[0])?)?.to_f64(), val_of_json(prop, parts[1])?, ease)?
+        } catch { Error { message } => fail Error { message: "$who: $message" } }
+    }
+}
+
+/// The value that a scene is saved with, so that looking at another time does not change the file.
+pub fn Timeline.first(t: Timeline, entity: str, prop: str) -> Option<Val> {
+    let .Some(i) = t.find(entity, prop) else { return .None }
+    t.tracks[i].sample(0.0)
+}
+
+/// Shows the scene as it is at a time of the timeline.
+pub fn Sim.pose(mut s: Sim, at: f64) {
+    s.film_time = at
+    let tracks = s.scene.timeline.tracks.clone()
+    s.cut = ""
+    s.caption = ""
+    s.fade = 0.0
+    for t in tracks {
+        let .Some(v) = t.sample(at) else { continue }
+        if !t.entity.is_empty() {
+            let .Some(i) = s.scene.find(t.entity) else { continue }
+            let id = s.scene.entities[i].id
+            if s.scene.entities[i].get(t.prop) is .Some(now) && now == v { continue }
+            try { s.set(id, t.prop, v)? } catch { Error { message } => s.fault("timeline: $message") }
+            continue
+        }
+        // Before its first key, a track of the scene does nothing.
+        if t.keys[0].at > at { continue }
+        match t.prop {
+            "cut" => if v is .Text(x) { s.cut = x.clone() }
+            "caption" => if v is .Text(x) { s.caption = x.clone() }
+            "fade" => if v is .Num(x) { s.fade = x.to_f32() }
+            _ => {}
+        }
+    }
+}
+
+/// Starts the timeline from the beginning.
+pub fn Sim.roll(mut s: Sim) {
+    s.film_time = 0.0
+    s.rolling = s.scene.timeline.length > 0.0
+}
+
+/// Moves the timeline by one tick, and does what lies in between.
+fn Sim.roll_on(mut s: Sim) {
+    if !s.rolling { return }
+    let from = s.film_time
+    let to = from + TICK.to_f64()
+    for i in 0..s.scene.timeline.tracks.len() {
+        let t: view Track = s.scene.timeline.tracks[i]
+        if !t.entity.is_empty() || (t.prop != "sound" && t.prop != "call") { continue }
+        for k in t.keys {
+            if k.at < from || k.at >= to { continue }
+            let .Text(what) = k.value else { continue }
+            if t.prop == "sound" { s.sounds.push(Sound { name: what.clone(), volume: 1.0 }) } else { s.calls.push(what.clone()) }
+        }
+    }
+    let length = s.scene.timeline.length
+    s.pose(std.f64.min(to, length))
+    if to >= length {
+        if s.scene.timeline.loops { s.film_time = 0.0 } else {
+            s.rolling = false
+            // The last picture stays; the game gets its camera back if a script started this.
+            if !s.scene.timeline.auto { s.cut = "" }
+        }
+    }
+}
+
+/// Draws the caption and the darkness over everything else.
+pub fn Sim.draw_film(mut s: Sim) {
+    let width = UI_HEIGHT * s.aspect
+    if s.fade > 0.0 { s.ui.rect(0.0, 0.0, width, UI_HEIGHT, math.Vec3.ZERO, std.f32.min(s.fade, 1.0)) }
+    if s.caption.is_empty() { return }
+    let text = s.caption.clone()
+    let w = std.f32.min(text_width(text, 28.0) + 40.0, width)
+    s.ui.rect((width - w) * 0.5, 618.0, w, 50.0, math.Vec3.ZERO, 0.55, 8.0)
+    s.ui.text(width * 0.5, 625.0, text, 28.0, math.Vec3.ONE, 1.0, .Center)
+}

@@ -1,0 +1,325 @@
+/// Scenes, and the JSON they are saved as: settings, then one line for each entity, with only what differs from the defaults.
+namespace engine
+
+pub struct Settings {
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -20.0, z: 0.0 }
+    pub sun: math.Vec3 = math.Vec3 { x: 0.5, y: 1.0, z: 0.35 }
+    pub sun_color: math.Vec3 = math.Vec3 { x: 1.0, y: 0.95, z: 0.87 }
+    pub sun_power: f32 = 3.0
+    pub ambient: f32 = 1.0
+    pub sky_top: math.Vec3 = math.Vec3 { x: 0.24, y: 0.45, z: 0.8 }
+    pub sky_bottom: math.Vec3 = math.Vec3 { x: 0.78, y: 0.86, z: 0.94 }
+    pub fog: f32 = 0.0
+    pub bloom: f32 = 0.6
+    pub exposure: f32 = 1.0
+}
+
+pub fn Settings.get(s: Settings, name: str) -> Option<Val> {
+    .Some(match name {
+        "gravity" => vec_val(s.gravity)
+        "sun" => vec_val(s.sun)
+        "sun_color" => .Text(color_text(s.sun_color))
+        "sun_power" => num_val(s.sun_power)
+        "ambient" => num_val(s.ambient)
+        "sky_top" => .Text(color_text(s.sky_top))
+        "sky_bottom" => .Text(color_text(s.sky_bottom))
+        "fog" => num_val(s.fog)
+        "bloom" => num_val(s.bloom)
+        "exposure" => num_val(s.exposure)
+        _ => return .None
+    })
+}
+
+pub fn Settings.set(mut s: Settings, name: str, v: Val) fails { Error } {
+    match name {
+        "gravity" => s.gravity = want_vec3(name, v)?
+        "sun" => s.sun = want_vec3(name, v)?
+        "sun_color" => s.sun_color = want_color(name, v)?
+        "sun_power" => s.sun_power = std.f32.max(want_num(name, v)?, 0.0)
+        "ambient" => s.ambient = std.f32.max(want_num(name, v)?, 0.0)
+        "sky_top" => s.sky_top = want_color(name, v)?
+        "sky_bottom" => s.sky_bottom = want_color(name, v)?
+        "fog" => s.fog = std.f32.max(want_num(name, v)?, 0.0)
+        "bloom" => s.bloom = std.f32.max(want_num(name, v)?, 0.0)
+        "exposure" => s.exposure = std.f32.max(want_num(name, v)?, 0.0)
+        _ => fail Error { message: "there is no setting \"$name\". Settings are: ${prop_names(setting_props())}" }
+    }
+}
+
+pub struct Scene {
+    pub settings: Settings = Settings {}
+    pub entities: Vec<Entity> = []
+    pub timeline: Timeline = Timeline {}
+    /// The id of the next entity.
+    pub next_id: u64 = 1
+}
+
+/// Where the entity of that name is in `entities`.
+pub fn Scene.find(s: Scene, name: str) -> Option<u64> {
+    for i in 0..s.entities.len() { if !s.entities[i].dead && s.entities[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Ids only grow and the list keeps their order, so a binary search finds them.
+pub fn Scene.index_of(s: Scene, id: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = s.entities.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = s.entities[mid].id
+        if at == id { return if s.entities[mid].dead { .None } else { .Some(mid) } }
+        if at < id { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// `wanted`, or with the first number after it that makes it unique.
+pub fn Scene.free_name(s: Scene, wanted: str) -> str {
+    let base = if wanted.is_empty() { "entity" } else { wanted.clone() }
+    if s.find(base) is .None { return base }
+    // Numbers near the next id are nearly always free, which keeps spawning in large scenes quick.
+    let n = s.next_id
+    while true {
+        let name = "${base}_$n"
+        if s.find(name) is .None { return name }
+        n += 1
+    }
+    base
+}
+
+/// Adds an entity at the end and gives its id. Its name must be free.
+pub fn Scene.add(mut s: Scene, move e: Entity) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    e.id = id
+    s.entities.push(move e)
+    id
+}
+
+/// The transform in the world, with those of the parents.
+pub fn Scene.world_matrix(s: Scene, i: u64) -> math.Mat4 {
+    let m = s.entities[i].matrix()
+    let at = i
+    // A loop of parents ends here too.
+    for _ in 0..16u64 {
+        if s.entities[at].parent.is_empty() { break }
+        let .Some(p) = s.find(s.entities[at].parent) else { break }
+        m = s.entities[p].matrix().mul(m)
+        at = p
+    }
+    m
+}
+
+// Reading.
+
+/// A JSON value as a property value: numbers, booleans, text, and lists of two or three numbers.
+pub fn val_of_json(name: str, v: std.json.Value) -> Val fails { Error } {
+    match v {
+        .Bool { value } => .Bool(value)
+        .Number { value } => .Num(json_num(name, value)?)
+        .Str { value } => .Text(value.clone())
+        .List { items } => {
+            if items.len() < 2 || items.len() > 3 { fail Error { message: "$name must have 3 numbers" } }
+            let c: [f32; 3] = [0.0, 0.0, 0.0]
+            for i in 0..items.len() {
+                let .Number { value } = items[i] else { fail Error { message: "$name must have only numbers" } }
+                c[i] = json_num(name, value)?.to_f32()
+            }
+            .Vec3(c[0], c[1], c[2])
+        }
+        _ => fail Error { message: "$name cannot be null or an object" }
+    }
+}
+
+priv fn json_num(name: str, n: std.json.Number) -> f64 fails { Error } {
+    std.num.parse_f64(n.text) catch { _ => fail Error { message: "$name is not a number" } }
+}
+
+/// Applies the members of a JSON object to an entity. `vars` is an object of the entity's own values.
+pub fn Entity.apply_json(mut e: Entity, v: std.json.Value) fails { Error } {
+    let .Object { keys, values } = v else { fail Error { message: "an entity must be an object like {\"name\": \"box\", \"shape\": \"box\"}" } }
+    for i in 0..keys.len() {
+        if keys[i] == "vars" {
+            let .Object { keys: names, values: vals } = values[i] else { fail Error { message: "vars must be an object like {\"speed\": 5}" } }
+            for j in 0..names.len() { e.set_var(names[j], val_of_json(names[j], vals[j])?) }
+        } else {
+            e.set(keys[i], val_of_json(keys[i], values[i])?)?
+        }
+    }
+}
+
+pub fn parse_json(text: str) -> std.json.Value fails { Error } {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { at, .. } => {
+        let line: u64 = 1
+        let b: [u8] = text
+        for i in 0..std.num.min(at, b.len()) { if b[i] == '\n' { line += 1 } }
+        fail Error { message: "not valid JSON at line $line" }
+    } }
+}
+
+pub fn Scene.from_json(text: str) -> Scene fails { Error } {
+    let root = parse_json(text)?
+    let .Object { keys, values } = root else { fail Error { message: "a scene must be an object with settings and entities" } }
+    let s = Scene {}
+    for i in 0..keys.len() {
+        match keys[i] {
+            "settings" => {
+                let .Object { keys: names, values: vals } = values[i] else { fail Error { message: "settings must be an object" } }
+                for j in 0..names.len() { s.settings.set(names[j], val_of_json(names[j], vals[j])?)? }
+            }
+            "entities" => {
+                let .List { items } = values[i] else { fail Error { message: "entities must be a list" } }
+                for j in 0..items.len() {
+                    let e = Entity {}
+                    try { e.apply_json(items[j])? } catch { Error { message } => {
+                        let who = if e.name.is_empty() { "entity ${j + 1}" } else { "entity \"${e.name}\"" }
+                        fail Error { message: "$who: $message" }
+                    } }
+                    if e.name.is_empty() { fail Error { message: "entity ${j + 1} needs a name" } }
+                    if s.find(e.name) is .Some(_) { fail Error { message: "two entities are called \"${e.name}\"" } }
+                    let _ = s.add(move e)
+                }
+            }
+            "timeline" => s.timeline.apply_json(values[i])?
+            _ => fail Error { message: "a scene has settings, entities and timeline, not \"${keys[i]}\"" }
+        }
+    }
+    s
+}
+
+// Writing.
+
+/// The shortest text that reads back as the same `f32`, without a decimal point if whole.
+pub fn num_text(n: f64) -> str {
+    if !std.f64.is_finite(n) { return "0" }
+    if std.f64.trunc(n) == n && std.f64.abs(n) < 1.0e15 { return "${n.to_i64()}" }
+    "${n.to_f32()}"
+}
+
+priv fn push_val(mut out: std.bytes.Bytes, v: Val) {
+    match v {
+        .Num(n) => out.push_str(num_text(n))
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Text(s) => out.push_str(std.json.encode(s))
+        .Vec3(x, y, z) => out.push_str("[${num_text(x.to_f64())}, ${num_text(y.to_f64())}, ${num_text(z.to_f64())}]")
+    }
+}
+
+priv fn push_member(mut out: std.bytes.Bytes, mut first: bool, name: str, v: Val) {
+    out.push_str(if first { " " } else { ", " })
+    first = false
+    out.push_str(std.json.encode(name))
+    out.push_str(": ")
+    push_val(mut out, v)
+}
+
+priv fn Entity.push_json(e: Entity, props: [Prop], plain: Entity, mut out: std.bytes.Bytes) {
+    out.push_str("{")
+    let first = true
+    for p in props {
+        let .Some(v) = e.get(p.name) else { continue }
+        if plain.get(p.name) is .Some(d) && d == v { continue }
+        push_member(mut out, mut first, p.name, v)
+    }
+    if !e.vars.is_empty() {
+        out.push_str(if first { " \"vars\": {" } else { ", \"vars\": {" })
+        let none_yet = true
+        for (name, v) in e.vars { push_member(mut out, mut none_yet, name, v) }
+        out.push_str(" }")
+    }
+    out.push_str(" }")
+}
+
+/// One entity as a line of JSON.
+pub fn Entity.to_json(e: Entity) -> str {
+    let out = std.bytes.Bytes.new()
+    e.push_json(entity_props(), Entity {}, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn Timeline.push_json(t: Timeline, mut out: std.bytes.Bytes) {
+    out.push_str(",\n  \"timeline\": { \"length\": ${num_text(t.length)}")
+    if !t.auto { out.push_str(", \"auto\": false") }
+    if t.loops { out.push_str(", \"loop\": true") }
+    out.push_str(", \"tracks\": [")
+    for i in 0..t.tracks.len() {
+        let x: view Track = t.tracks[i]
+        out.push_str(if i == 0 { "\n    { " } else { ",\n    { " })
+        if !x.entity.is_empty() { out.push_str("\"entity\": ${std.json.encode(x.entity)}, ") }
+        out.push_str("\"prop\": ${std.json.encode(x.prop)}, \"keys\": [")
+        for j in 0..x.keys.len() {
+            out.push_str(if j == 0 { "[" } else { ", [" })
+            out.push_str("${num_text(x.keys[j].at)}, ")
+            push_val(mut out, x.keys[j].value)
+            if x.keys[j].ease != 0 { out.push_str(", \"${EASES[x.keys[j].ease]}\"") }
+            out.push_str("]")
+        }
+        out.push_str("] }")
+    }
+    out.push_str("\n  ] }")
+}
+
+pub fn Scene.to_json(s: Scene) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"settings\": {")
+    let plain = Settings {}
+    let first = true
+    for p in setting_props() {
+        let .Some(v) = s.settings.get(p.name) else { continue }
+        if plain.get(p.name) is .Some(d) && d == v { continue }
+        push_member(mut out, mut first, p.name, v)
+    }
+    out.push_str(" },\n  \"entities\": [")
+    let (props, blank) = (entity_props(), Entity {})
+    let any = false
+    for e in s.entities {
+        if e.dead { continue }
+        out.push_str(if any { ",\n    " } else { "\n    " })
+        any = true
+        let shown = e.clone()
+        for t in s.timeline.tracks {
+            if t.entity != e.name { continue }
+            if t.sample(0.0) is .Some(v) { shown.set(t.prop, v) ?? () }
+        }
+        shown.push_json(props, blank, mut out)
+    }
+    out.push_str("\n  ]")
+    if s.timeline.length > 0.0 || !s.timeline.tracks.is_empty() { s.timeline.push_json(mut out) }
+    out.push_str("\n}\n")
+    out.to_str() ?? ""
+}
+
+/// Changes the entity of this name, or adds it. `rename` gives it another name. True if it was added.
+pub fn Scene.upsert(mut s: Scene, v: std.json.Value) -> bool fails { Error } {
+    let .Object { keys, values } = v else { fail Error { message: "an entity must be an object with a name" } }
+    let name = ""
+    let to = ""
+    for i in 0..keys.len() {
+        if values[i] is .Str { value } {
+            if keys[i] == "name" { name = value.clone() }
+            if keys[i] == "rename" { to = value.clone() }
+        }
+    }
+    if name.is_empty() { fail Error { message: "every entity needs a name" } }
+    let found = s.find(name)
+    let e = if found is .Some(i) { s.entities[i].clone() } else { Entity {} }
+    for i in 0..keys.len() {
+        if keys[i] == "rename" { continue }
+        if keys[i] == "vars" {
+            let .Object { keys: names, values: vals } = values[i] else { fail Error { message: "$name: vars must be an object like {\"speed\": 5}" } }
+            for j in 0..names.len() { e.set_var(names[j], val_of_json(names[j], vals[j])?) }
+        } else { try { e.set(keys[i], val_of_json(keys[i], values[i])?)? } catch { Error { message } => fail Error { message: "$name: $message" } } }
+    }
+    if !to.is_empty() {
+        if s.find(to) is .Some(_) { fail Error { message: "another entity is called \"$to\"" } }
+        e.name = to.clone()
+        for x in mut s.entities { if x.parent == name { x.parent = to.clone() } }
+    }
+    if found is .Some(i) {
+        s.entities[i] = move e
+        false
+    } else {
+        let _ = s.add(move e)
+        true
+    }
+}

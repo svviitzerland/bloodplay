@@ -1,0 +1,12 @@
+/// `engine`: scenes, physics, Lua gameplay and UI draw lists. No windows, files or GPU: it only turns state into frames.
+Package {
+    name: "engine"
+    version: "0.1.0"
+    src: "."
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "bbox3d", source: .Git { url: "https://github.com/Joseluk/bbox3d.git", tag: "v0.2.4", path: "pkg/bbox3d" }, caps: [.Scheduler] }
+        Dep { name: "lua", source: .Blood }
+        Dep { name: "math", source: .Blood }
+    ]
+}

@@ -1,0 +1,426 @@
+/// Lua for gameplay and tools. The machine has no files or network: all it can reach is the scene.
+namespace engine
+
+/// A Lua machine with the engine's functions.
+pub struct Scripts {
+    priv vm: lua.Vm
+    priv ticks: u64 = 0
+    /// Set after an endless loop, until a script changes.
+    pub stopped: bool = false
+}
+
+priv const LIMITS: lua.Limits = lua.Limits { max_steps: 20_000_000, max_depth: 200, max_tables: 4_000_000, max_mem_bytes: 536_870_912 }
+
+priv const HOST_FUNCTIONS: [str; 46] = [
+    "_props", "_get", "_set", "_vars", "_find", "_all", "_spawn", "_destroy", "_alive", "_has",
+    "_push", "_spin", "_raycast", "_burst", "_sound", "_shake", "_time", "_rand", "_setting", "_command",
+    "_key", "_mouse", "_rect", "_line", "_text", "_text_width", "_screen", "_project", "_fresh", "_gone",
+    "_hits", "_error", "_schema", "_pick", "_camera", "_state", "_select", "_mark", "_undo", "_entities",
+    "_files", "_typed", "_calls", "_timeline", "_clip", "_icon",
+]
+
+/// Names that scripts can use as properties, without being saved ones.
+priv const SHORTHANDS: [str; 8] = ["x", "y", "z", "vel", "vx", "vy", "vz", "yaw"]
+
+pub fn Scripts.new(mut sim: Sim) -> Scripts fails { Error } {
+    let vm = match try { lua.Vm.with_limits(LIMITS)? } {
+        .Ok(x) => move x
+        .Err(e) => fail Error { message: "Lua could not start: ${e.message}" }
+    }
+    for f in HOST_FUNCTIONS { vm.register_fn(f) ?? () }
+    let s = Scripts { vm: move vm }
+    let _ = s.eval(mut sim, PRELUDE)
+    s
+}
+
+/// Lends the scene to the host functions while Lua runs.
+priv layer Host.Live(state: view std.sync.Shared<std.sync.Mutex<Sim>>): lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        std.sync.Shared.with_mutex(state) { mut sim => host_call(mut sim, name, args)? }
+    }
+    fn print(line: str) { std.sync.Shared.with_mutex(state) { mut sim => sim.say(line) } }
+}
+
+/// Calls a global function, or runs `source` if there is no name. What goes wrong becomes a fault of the scene.
+priv fn Scripts.run(mut s: Scripts, mut sim: Sim, name: str, args: [lua.Value], source: str = "") -> bool {
+    let shared = std.sync.Shared.new_mutex(std.mem.replace(mut sim, Sim {}))
+    let done = provide { Host.Live(shared) } { try {
+        let _ = if name.is_empty() { s.vm.eval_with_host(source)? } else { s.vm.call_with_host(name, args)? }
+    } }
+    match std.sync.Shared.try_unwrap_mutex(move shared) {
+        .Ok(back) => sim = move back
+        .Err(still) => std.sync.Shared.release_mutex(move still)
+    }
+    let _ = s.vm.take_output()
+    match done {
+        .Ok(_) => true
+        .Err(e) => {
+            let who = lua.Value.to_str(s.vm.get_global("_WHO") ?? lua.Value.Nil) ?? ""
+            if e.kind is .Limit {
+                s.stopped = true
+                sim.fault("$who ran too long or used too much memory. Is there an endless loop? Scripts are stopped")
+            } else { sim.fault(if who.is_empty() { e.message.clone() } else { "$who: ${e.message}" }) }
+            false
+        }
+    }
+}
+
+priv fn Scripts.eval(mut s: Scripts, mut sim: Sim, source: str) -> bool {
+    s.run(mut sim, "", [], source)
+}
+
+/// Compiles a script and puts it in the place of the one with the same path. What entities remember is kept.
+pub fn Scripts.load(mut s: Scripts, path: str, source: str) -> Option<str> {
+    // On the first line, so that line numbers stay right. The functions become locals, which keeps scripts apart.
+    let whole = "_module(${std.json.encode(path)}, function() local start, update, hit, draw; $source\nreturn { start = start, update = update, hit = hit, draw = draw } end)"
+    if try { lua.compile(whole)? } is .Err(e) { return .Some("$path: ${e.message}") }
+    let sim = Sim {}
+    s.stopped = false
+    let _ = s.eval(mut sim, whole)
+    if sim.errors.len() > 0 { .Some(sim.errors[0].clone()) } else { .None }
+}
+
+priv fn Scripts.call(mut s: Scripts, mut sim: Sim, name: str, args: [lua.Value]) {
+    if s.stopped { return }
+    let _ = s.run(mut sim, name, args)
+}
+
+/// Forgets the entities of the last scene. Globals stay.
+pub fn Scripts.reset(mut s: Scripts, mut sim: Sim) { s.call(mut sim, "_reset", []) }
+
+/// Runs `update` and `draw` of a script that belongs to no entity.
+pub fn Scripts.tool(mut s: Scripts, mut sim: Sim, path: str) {
+    s.call(mut sim, "_tool", [lua.Value.from_str(path), .Num(TICK.to_f64())])
+    s.tidy()
+}
+
+/// Frees what Lua no longer uses, now and then.
+priv fn Scripts.tidy(mut s: Scripts) {
+    s.ticks += 1
+    if s.ticks % 120 == 0 { s.vm.collect() }
+}
+
+/// One sixtieth of a second: scripts, physics, hits, then drawing.
+pub fn Sim.tick(mut sim: Sim, mut scripts: Scripts) {
+    sim.ui.data.clear()
+    sim.ui.unclip()
+    if sim.playing && !sim.paused {
+        sim.time += TICK.to_f64()
+        sim.ticks += 1
+        scripts.call(mut sim, "_update", [.Num(TICK.to_f64())])
+        sim.roll_on()
+        sim.move_bodies()
+        scripts.call(mut sim, "_after_physics", [])
+        scripts.tidy()
+        sim.draw_film()
+    }
+    sim.sweep()
+}
+
+/// Ends the tick for input. Tools that run after [[Sim.tick]] still see it.
+pub fn Sim.end_tick(mut sim: Sim) { sim.input.settle() }
+
+// What Lua asks for.
+
+priv fn arg_num(args: [lua.Value], i: u64) -> f32 {
+    if i < args.len() && args[i] is .Num(n) { n.to_f32() } else { 0.0 }
+}
+priv fn arg_id(args: [lua.Value], i: u64) -> u64 {
+    if i < args.len() && args[i] is .Num(n) && n > 0.0 { n.to_u64() } else { 0 }
+}
+priv fn arg_str(args: [lua.Value], i: u64) -> str {
+    if i >= args.len() { return "" }
+    match args[i] {
+        .Str(_) => lua.Value.to_str(args[i]) ?? ""
+        .Num(n) => num_text(n)
+        .Bool(b) => if b { "true" } else { "false" }
+        _ => ""
+    }
+}
+priv fn arg_vec(args: [lua.Value], i: u64) -> math.Vec3 { math.Vec3.new(arg_num(args, i), arg_num(args, i + 1), arg_num(args, i + 2)) }
+priv fn arg_color(args: [lua.Value], i: u64) -> math.Vec3 fails { lua.Error } {
+    let v = if i < args.len() { val_of_lua(args[i]) } else { Option<Val>.None }
+    let .Some(x) = v else { fail lua.Error.host("a color like \"#ff8800\" is missing") }
+    want_color("color", x) catch { Error { message } => fail lua.Error.host(message) }
+}
+
+/// Numbers, booleans, text, and tables like `{1, 2, 3}` or `{x = 1, y = 2, z = 3}`.
+priv fn val_of_lua(v: lua.Value) -> Option<Val> {
+    match v {
+        .Num(n) => .Some(.Num(n))
+        .Bool(b) => .Some(.Bool(b))
+        .Str(_) => .Some(.Text(lua.Value.to_str(v)?))
+        .Table(entries) => {
+            let c: [f32; 3] = [0.0, 0.0, 0.0]
+            let found: u64 = 0
+            for e in entries {
+                let .Num(n) = e.value else { return .None }
+                let at: u64 = match e.key {
+                    .Num(k) => if k >= 1.0 && k <= 3.0 { k.to_u64() - 1 } else { return .None }
+                    .Str(k) => if k.len() == 1 && k[0] >= 'x' && k[0] <= 'z' { (k[0] - 'x').to_u64() } else { return .None }
+                    _ => return .None
+                }
+                c[at] = n.to_f32()
+                found += 1
+            }
+            if found >= 2 { .Some(.Vec3(c[0], c[1], c[2])) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn to_lua(v: Val) -> Vec<lua.Value> {
+    match v {
+        .Num(n) => [.Num(n)]
+        .Bool(b) => [.Bool(b)]
+        .Text(s) => [lua.Value.from_str(s)]
+        .Vec3(x, y, z) => [.Num(x.to_f64()), .Num(y.to_f64()), .Num(z.to_f64())]
+    }
+}
+
+priv fn num(x: f32) -> lua.Value { .Num(x.to_f64()) }
+priv fn list(move items: Vec<lua.Value>) -> lua.Value {
+    let out: Vec<lua.Entry> = []
+    let n: f64 = 1.0
+    for x in move items {
+        out.push(lua.Entry { key: .Num(n), value: move x })
+        n += 1.0
+    }
+    .Table(move out)
+}
+priv fn field(name: str, move v: lua.Value) -> lua.Entry { lua.Entry { key: lua.Value.from_str(name), value: move v } }
+priv fn ids(xs: [u64]) -> lua.Value { list([lua.Value.Num(x.to_f64()) for x in xs]) }
+priv fn id_or_nil(x: Option<u64>) -> Vec<lua.Value> { if x is .Some(id) { [.Num(id.to_f64())] } else { [.Nil] } }
+
+/// An entity from a table of properties. Other names become the entity's own values.
+priv fn entity_of_lua(v: lua.Value) -> Entity fails { lua.Error } {
+    let .Table(entries) = v else { fail lua.Error.host("spawn takes a table like { shape = \"box\", pos = {0, 1, 0} }") }
+    let e = Entity {}
+    let blank = Entity {}
+    for x in entries {
+        let .Some(name) = lua.Value.to_str(x.key) else { fail lua.Error.host("spawn takes names, not a list") }
+        let .Some(val) = val_of_lua(x.value) else { fail lua.Error.host("spawn: $name cannot be ${lua.Value.type_name(x.value)}. Set it on the entity that spawn returns") }
+        if blank.get(name) is .Some(_) {
+            try { e.set(name, val)? } catch { Error { message } => fail lua.Error.host("spawn: $message") }
+        } else { e.set_var(name, move val) }
+    }
+    if e.name.is_empty() { e.name = if e.shape == 0 { "entity" } else { SHAPES[e.shape].clone() } }
+    e
+}
+
+priv fn host_call(mut s: Sim, name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    match name {
+        "_get" => {
+            let .Some(i) = s.scene.index_of(arg_id(args, 0)) else { return [.Nil] }
+            if s.scene.entities[i].get(arg_str(args, 1)) is .Some(v) { to_lua(v) } else { [.Nil] }
+        }
+        "_set" => {
+            let prop = arg_str(args, 1)
+            let .Some(v) = val_of_lua(args[2]) else { fail lua.Error.host("$prop cannot be ${lua.Value.type_name(args[2])}") }
+            try { s.set(arg_id(args, 0), prop, v)? } catch { Error { message } => fail lua.Error.host(message) }
+            []
+        }
+        "_alive" => [.Bool(s.scene.index_of(arg_id(args, 0)) is .Some(_))]
+        "_has" => {
+            let .Some(i) = s.scene.index_of(arg_id(args, 0)) else { return [.Bool(false)] }
+            [.Bool(s.scene.entities[i].has_tag(arg_str(args, 1)))]
+        }
+        "_find" => {
+            let .Some(i) = s.scene.find(arg_str(args, 0)) else { return [.Nil] }
+            [.Num(s.scene.entities[i].id.to_f64())]
+        }
+        "_all" => {
+            let tag = arg_str(args, 0)
+            [ids([e.id for e in s.scene.entities if !e.dead && (tag.is_empty() || e.has_tag(tag))])]
+        }
+        "_vars" => {
+            let .Some(i) = s.scene.index_of(arg_id(args, 0)) else { return [list([])] }
+            let out: Vec<lua.Value> = []
+            for (n, v) in s.scene.entities[i].vars {
+                let row: Vec<lua.Value> = [lua.Value.from_str(n)]
+                for x in to_lua(v) { row.push(x.clone()) }
+                out.push(list(move row))
+            }
+            [list(move out)]
+        }
+        "_spawn" => {
+            if args.len() == 0 { fail lua.Error.host("spawn takes a table") }
+            if s.scene.entities.len() >= 20_000 { fail lua.Error.host("there are already 20000 entities. Are some never destroyed?") }
+            let e = entity_of_lua(args[0])?
+            [.Num(s.spawn(move e).to_f64())]
+        }
+        "_destroy" => { s.destroy(arg_id(args, 0)); [] }
+        "_push" => { s.push(arg_id(args, 0), arg_vec(args, 1)); [] }
+        "_spin" => { s.spin(arg_id(args, 0), arg_vec(args, 1)); [] }
+        "_raycast" => hit_values(s.raycast(arg_vec(args, 0), arg_vec(args, 3), arg_num(args, 6), arg_id(args, 7)))
+        "_pick" => hit_values(s.pick(arg_num(args, 0), arg_num(args, 1)))
+        "_burst" => {
+            s.burst(arg_vec(args, 0), arg_id(args, 3), arg_color(args, 4)?, arg_num(args, 5), arg_num(args, 6), arg_num(args, 7))
+            []
+        }
+        "_sound" => {
+            if s.sounds.len() < 32 { s.sounds.push(Sound { name: arg_str(args, 0), volume: std.f32.clamp(arg_num(args, 1), 0.0, 4.0) }) }
+            []
+        }
+        "_shake" => { s.shake = std.f32.clamp(arg_num(args, 0), 0.0, 5.0); [] }
+        "_time" => [.Num(s.time)]
+        "_rand" => [num(s.rand())]
+        "_setting" => {
+            let n = arg_str(args, 0)
+            if args.len() > 1 {
+                let .Some(v) = val_of_lua(args[1]) else { fail lua.Error.host("$n cannot be ${lua.Value.type_name(args[1])}") }
+                try { s.scene.settings.set(n, v)? } catch { Error { message } => fail lua.Error.host(message) }
+                return []
+            }
+            let .Some(v) = s.scene.settings.get(n) else { fail lua.Error.host("there is no setting \"$n\"") }
+            to_lua(v)
+        }
+        "_command" => { s.commands.push((arg_str(args, 0), arg_str(args, 1))); [] }
+        "_key" => {
+            let k = arg_str(args, 0)
+            [.Bool(match arg_num(args, 1).to_u32() { 0 => s.input.down.contains(k), 1 => s.input.pressed.contains(k), _ => s.input.released.contains(k) })]
+        }
+        "_mouse" => [num(s.input.mouse.x), num(s.input.mouse.y), num(s.input.moved.x), num(s.input.moved.y), num(s.input.wheel)]
+        "_rect" => {
+            s.ui.rect(arg_num(args, 0), arg_num(args, 1), arg_num(args, 2), arg_num(args, 3), arg_color(args, 4)?, arg_num(args, 5), arg_num(args, 6), arg_num(args, 7))
+            []
+        }
+        "_line" => {
+            s.ui.line(arg_num(args, 0), arg_num(args, 1), arg_num(args, 2), arg_num(args, 3), arg_num(args, 5), arg_color(args, 4)?, arg_num(args, 6))
+            []
+        }
+        "_text" => {
+            let align: Align = match arg_str(args, 5) { "center" => .Center, "right" => .Right, _ => .Left }
+            s.ui.text(arg_num(args, 1), arg_num(args, 2), arg_str(args, 0), arg_num(args, 3), arg_color(args, 4)?, arg_num(args, 6), align, arg_num(args, 7))
+            []
+        }
+        "_text_width" => [num(text_width(arg_str(args, 0), arg_num(args, 1)))]
+        "_screen" => [num(UI_HEIGHT * s.aspect)]
+        "_project" => if s.project(arg_vec(args, 0)) is .Some(p) { [num(p.x), num(p.y)] } else { [.Nil] }
+        "_fresh" => {
+            let out = ids(s.fresh)
+            s.fresh.clear()
+            [move out]
+        }
+        "_gone" => [ids(s.gone)]
+        "_hits" => [list([ids([a, b]) for (a, b) in s.hits])]
+        "_error" => { s.fault(arg_str(args, 0)); [] }
+        "_props" => {
+            let out = [lua.Value.from_str(p.name) for p in entity_props()]
+            for x in SHORTHANDS { out.push(lua.Value.from_str(x)) }
+            [list(move out)]
+        }
+        // The rest is for the editor.
+        "_schema" => [list([list_of_prop(p) for p in if arg_str(args, 0) == "settings" { setting_props() } else { entity_props() }])]
+        "_entities" => [list([.Table([field("id", .Num(e.id.to_f64())), field("name", lua.Value.from_str(e.name)), field("parent", lua.Value.from_str(e.parent)), field("shape", lua.Value.from_str(SHAPES[e.shape]))]) for e in s.scene.entities if !e.dead])]
+        "_state" => [.Table([
+            field("playing", .Bool(s.playing)), field("paused", .Bool(s.paused)), field("scene", lua.Value.from_str(s.scene_path)),
+            field("selected", .Num(s.selected.to_f64())), field("errors", list([lua.Value.from_str(e) for e in s.errors])),
+            field("log", list([lua.Value.from_str(l) for l in s.log[s.log.len() - std.num.min(s.log.len(), 200)..]])), field("undo", .Num(s.undo.len().to_f64())), field("redo", .Num(s.redo.len().to_f64())), field("ticks", .Num(s.ticks.to_f64())),
+        ])]
+        "_files" => [list([lua.Value.from_str(f) for f in s.files])]
+        "_typed" => [list([lua.Value.from_str(k) for k in s.input.pressed])]
+        "_clip" => {
+            if args.len() == 4 { s.ui.clip(arg_num(args, 0), arg_num(args, 1), arg_num(args, 2), arg_num(args, 3)) } else { s.ui.unclip() }
+            []
+        }
+        "_icon" => {
+            let n = arg_str(args, 0)
+            if !s.ui.icon(n, arg_num(args, 1), arg_num(args, 2), arg_num(args, 3), arg_color(args, 4)?, arg_num(args, 5)) { fail lua.Error.host("there is no icon \"$n\"") }
+            []
+        }
+        "_calls" => {
+            let out = list([lua.Value.from_str(c) for c in s.calls])
+            s.calls.clear()
+            [move out]
+        }
+        "_timeline" => timeline_call(mut s, args)?
+        "_select" => { s.selected = arg_id(args, 0); [] }
+        "_mark" => { s.mark(); [] }
+        "_undo" => { s.step_back(arg_str(args, 0) == "redo"); [] }
+        "_camera" => {
+            if args.len() == 0 {
+                let .Some(c) = s.free_cam else { return [.Nil] }
+                return [num(c.pos.x), num(c.pos.y), num(c.pos.z), num(c.pitch), num(c.yaw)]
+            }
+            s.free_cam = if args[0] is .Bool(false) { .None } else { .Some(FreeCam { pos: arg_vec(args, 0), pitch: std.f32.clamp(arg_num(args, 3), -89.0, 89.0), yaw: arg_num(args, 4) }) }
+            s.grid = s.free_cam is .Some(_)
+            []
+        }
+        _ => fail lua.Error.host("there is no function $name")
+    }
+}
+
+/// What scripts and the editor do with the timeline.
+priv fn timeline_call(mut s: Sim, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let (entity, prop, at) = (arg_str(args, 1), arg_str(args, 2), arg_num(args, 3).to_f64())
+    match arg_str(args, 0) {
+        "get" => [.Table([
+            field("length", .Num(s.scene.timeline.length)), field("time", .Num(s.film_time)), field("rolling", .Bool(s.rolling)), field("auto", .Bool(s.scene.timeline.auto)),
+            field("tracks", list([.Table([
+                field("entity", lua.Value.from_str(t.entity)), field("prop", lua.Value.from_str(t.prop)),
+                field("keys", list([.Table([field("at", .Num(k.at)), field("ease", lua.Value.from_str(EASES[k.ease])), field("value", lua.Value.from_str(if k.value is .Text(x) { x.clone() } else { "" }))]) for k in t.keys])),
+            ]) for t in s.scene.timeline.tracks])),
+        ])]
+        "roll" => { s.roll(); [] }
+        "seek" => { s.pose(std.f64.max(arg_num(args, 1).to_f64(), 0.0)); [] }
+        "length" => { s.scene.timeline.length = std.f64.max(arg_num(args, 1).to_f64(), 0.0); [] }
+        // Without a value, the key keeps what the entity has now.
+        "key" => {
+            let v = if args.len() > 4 { val_of_lua(args[4]) } else if s.scene.find(entity) is .Some(i) { s.scene.entities[i].get(prop) } else { Option<Val>.None }
+            let .Some(x) = v else { fail lua.Error.host("there is no $entity.$prop to make a key of") }
+            try { s.scene.timeline.key(entity, prop, at, x)? } catch { Error { message } => fail lua.Error.host(message) }
+            []
+        }
+        "unkey" => { s.scene.timeline.unkey(entity, prop, at); [] }
+        "move" => {
+            let to = std.f64.max(arg_num(args, 4).to_f64(), 0.0)
+            let .Some(i) = s.scene.timeline.find(entity, prop) else { return [] }
+            for n in 0..s.scene.timeline.tracks[i].keys.len() {
+                let k: view Key = s.scene.timeline.tracks[i].keys[n]
+                if std.f64.abs(k.at - at) > 0.001 { continue }
+                let (value, ease) = (k.value.clone(), k.ease)
+                s.scene.timeline.tracks[i].keys.retain { k => std.f64.abs(k.at - at) > 0.001 }
+                s.scene.timeline.tracks[i].put(to, move value, ease)
+                s.scene.timeline.length = std.f64.max(s.scene.timeline.length, to)
+                break
+            }
+            []
+        }
+        _ => fail lua.Error.host("a timeline does not do that")
+    }
+}
+
+priv fn hit_values(h: Option<Hit>) -> Vec<lua.Value> {
+    let .Some(h) = h else { return [.Nil] }
+    [.Num(h.id.to_f64()), num(h.point.x), num(h.point.y), num(h.point.z), num(h.normal.x), num(h.normal.y), num(h.normal.z), num(h.distance)]
+}
+
+priv fn list_of_prop(p: Prop) -> lua.Value {
+    .Table([
+        field("name", lua.Value.from_str(p.name)), field("group", lua.Value.from_str(p.group)), field("doc", lua.Value.from_str(p.doc)),
+        field("kind", lua.Value.from_str(match p.kind { .Num => "num", .Bool => "bool", .Text => "text", .Vec3 => "vec3", .Color => "color", .Choice => "choice" })),
+        field("choices", list([lua.Value.from_str(c) for c in p.choices])),
+    ])
+}
+
+/// Remembers the scene, to come back to with [[Sim.step_back]]. Call it before a change.
+pub fn Sim.mark(mut s: Sim) {
+    let now = s.scene.to_json()
+    if s.undo.len() > 0 && s.undo[s.undo.len() - 1] == now { return }
+    s.undo.push(now)
+    if s.undo.len() > 100 { let _ = try { s.undo.remove(0)? } }
+    s.redo.clear()
+}
+
+/// Undoes the last change, or does it again.
+pub fn Sim.step_back(mut s: Sim, forward: bool) {
+    if s.playing { return }
+    let now = s.scene.to_json()
+    let text = if forward { s.redo.pop() ?? return } else { s.undo.pop() ?? return }
+    let name = if s.scene.index_of(s.selected) is .Some(i) { s.scene.entities[i].name.clone() } else { "" }
+    let .Ok(scene) = try { Scene.from_json(text)? } else { return }
+    if forward { s.undo.push(now) } else { s.redo.push(now) }
+    s.open(move scene)
+    s.selected = if s.scene.find(name) is .Some(i) { s.scene.entities[i].id } else { 0 }
+}

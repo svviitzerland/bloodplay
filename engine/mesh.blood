@@ -1,0 +1,173 @@
+/// Triangles for the built-in shapes, and a reader for Wavefront .obj files.
+namespace engine
+
+/// Vertices of 8 floats each: position, normal, texture coordinates.
+pub struct Mesh {
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u32 { (m.vertices.len() / 8).to_u32() }
+
+priv fn Mesh.vertex(mut m: Mesh, p: math.Vec3, n: math.Vec3, u: f32, v: f32) {
+    for x in [p.x, p.y, p.z, n.x, n.y, n.z, u, v] { m.vertices.push(x) }
+}
+
+/// Four corners, counterclockwise from the front.
+priv fn Mesh.quad(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let at = m.vertex_count()
+    m.vertex(a, n, 0.0, 1.0)
+    m.vertex(b, n, 1.0, 1.0)
+    m.vertex(c, n, 1.0, 0.0)
+    m.vertex(d, n, 0.0, 0.0)
+    for i in [0u32, 1, 2, 0, 2, 3] { m.indices.push(at + i) }
+}
+
+pub fn mesh_box() -> Mesh {
+    let m = Mesh {}
+    let h: f32 = 0.5
+    let v: fn(f32, f32, f32) -> math.Vec3 = { (x: f32, y: f32, z: f32) -> math.Vec3 => math.Vec3.new(x, y, z) }
+    m.quad(v(-h, -h, h), v(h, -h, h), v(h, h, h), v(-h, h, h))
+    m.quad(v(h, -h, -h), v(-h, -h, -h), v(-h, h, -h), v(h, h, -h))
+    m.quad(v(h, -h, h), v(h, -h, -h), v(h, h, -h), v(h, h, h))
+    m.quad(v(-h, -h, -h), v(-h, -h, h), v(-h, h, h), v(-h, h, -h))
+    m.quad(v(-h, h, h), v(h, h, h), v(h, h, -h), v(-h, h, -h))
+    m.quad(v(-h, -h, -h), v(h, -h, -h), v(h, -h, h), v(-h, -h, h))
+    m
+}
+
+/// A 1 by 1 meter floor that faces up.
+pub fn mesh_plane() -> Mesh {
+    let m = Mesh {}
+    m.quad(math.Vec3.new(-0.5, 0.0, 0.5), math.Vec3.new(0.5, 0.0, 0.5), math.Vec3.new(0.5, 0.0, -0.5), math.Vec3.new(-0.5, 0.0, -0.5))
+    m
+}
+
+/// A 1 by 1 meter picture that faces +Z.
+pub fn mesh_sprite() -> Mesh {
+    let m = Mesh {}
+    m.quad(math.Vec3.new(-0.5, -0.5, 0.0), math.Vec3.new(0.5, -0.5, 0.0), math.Vec3.new(0.5, 0.5, 0.0), math.Vec3.new(-0.5, 0.5, 0.0))
+    m
+}
+
+/// Turns a profile of `(radius, height, normal out, normal up)` about the Y axis, from the bottom to the top.
+priv fn lathe(rings: [(f32, f32, f32, f32)], sides: u32) -> Mesh {
+    let m = Mesh {}
+    let rows = rings.len().to_u32()
+    for r in 0..rings.len() {
+        let (radius, y, out, up) = rings[r]
+        for s in 0..=sides {
+            let u = s.to_f32() / sides.to_f32()
+            let (sin, cos) = std.f32.sin_cos(u * std.f32.TAU)
+            m.vertex(math.Vec3.new(sin * radius, y, cos * radius), math.Vec3.new(sin * out, up, cos * out).normalize_or_zero(), u, 1.0 - r.to_f32() / (rows - 1).to_f32())
+        }
+    }
+    let w = sides + 1
+    for r in 0..rows - 1 {
+        for s in 0..sides {
+            let a = r * w + s
+            for i in [a, a + 1, a + w + 1, a, a + w + 1, a + w] { m.indices.push(i) }
+        }
+    }
+    m
+}
+
+pub fn mesh_sphere() -> Mesh {
+    let rings: Vec<(f32, f32, f32, f32)> = []
+    for i in 0..=20u64 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / 20.0 * std.f32.PI)
+        rings.push((s * 0.5, -c * 0.5, s, -c))
+    }
+    lathe(rings, 32)
+}
+
+/// 2 meters tall and 1 wide.
+pub fn mesh_capsule() -> Mesh {
+    let rings: Vec<(f32, f32, f32, f32)> = []
+    for i in 0..=20u64 {
+        // The middle ring is there twice, and the straight part is between the two.
+        for top in 0..2u64 {
+            if (top == 0 && i > 10) || (top == 1 && i < 10) { continue }
+            let (s, c) = std.f32.sin_cos(i.to_f32() / 20.0 * std.f32.PI)
+            rings.push((s * 0.5, -c * 0.5 + if top == 0 { -0.5f32 } else { 0.5f32 }, s, -c))
+        }
+    }
+    lathe(rings, 32)
+}
+
+pub fn mesh_cylinder() -> Mesh {
+    lathe([(0.0f32, -0.5f32, 0.0f32, -1.0f32), (0.5, -0.5, 0.0, -1.0), (0.5, -0.5, 1.0, 0.0), (0.5, 0.5, 1.0, 0.0), (0.5, 0.5, 0.0, 1.0), (0.0, 0.5, 0.0, 1.0)], 32)
+}
+
+pub fn mesh_cone() -> Mesh {
+    lathe([(0.0f32, -0.5f32, 0.0f32, -1.0f32), (0.5, -0.5, 0.0, -1.0), (0.5, -0.5, 1.0, 0.5), (0.0, 0.5, 1.0, 0.5)], 32)
+}
+
+/// The mesh of a shape by its place in [[SHAPES]]. `none` and `mesh` have none of their own.
+pub fn builtin_mesh(shape: u64) -> Mesh {
+    match shape {
+        1 => mesh_box()
+        2 => mesh_sphere()
+        3 => mesh_capsule()
+        4 => mesh_cylinder()
+        5 => mesh_cone()
+        6 => mesh_plane()
+        7 => mesh_sprite()
+        _ => Mesh {}
+    }
+}
+
+priv struct ObjCorner { p: u64, t: Option<u64>, n: Option<u64> }
+
+/// An index of an .obj file: from 1, or from the end if negative.
+priv fn obj_index(text: str, count: u64) -> Option<u64> {
+    let n = std.num.parse_i64(text) catch { _ => return .None }
+    let at = if n < 0 { count.to_i64() + n } else { n - 1 }
+    if at < 0 || at >= count.to_i64() { .None } else { .Some(at.to_u64()) }
+}
+
+priv fn obj_num(words: [str], i: u64) -> f32 { if i < words.len() { (std.num.parse_f64(words[i]) ?? 0.0).to_f32() } else { 0.0 } }
+
+/// Reads positions, normals, texture coordinates and faces. Materials and groups are left out.
+pub fn parse_obj(text: str) -> Mesh fails { Error } {
+    let m = Mesh {}
+    let (ps, ns): (Vec<math.Vec3>, Vec<math.Vec3>) = ([], [])
+    let ts: Vec<(f32, f32)> = []
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let words: Vec<str> = [w.clone() for w in line.trim().replace("\t", " ").split(" ") if !w.is_empty()]
+        if words.is_empty() { continue }
+        let bad = "line $line_no of the .obj file is not understood"
+        match words[0] {
+            "v" => ps.push(math.Vec3.new(obj_num(words, 1), obj_num(words, 2), obj_num(words, 3)))
+            "vn" => ns.push(math.Vec3.new(obj_num(words, 1), obj_num(words, 2), obj_num(words, 3)))
+            "vt" => ts.push((obj_num(words, 1), 1.0 - obj_num(words, 2)))
+            "f" => {
+                let corners: Vec<ObjCorner> = []
+                for i in 1..words.len() {
+                    let parts = words[i].split("/")
+                    let .Some(p) = obj_index(parts[0], ps.len()) else { fail Error { message: move bad } }
+                    corners.push(ObjCorner {
+                        p
+                        t: if parts.len() > 1 { obj_index(parts[1], ts.len()) } else { .None }
+                        n: if parts.len() > 2 { obj_index(parts[2], ns.len()) } else { .None }
+                    })
+                }
+                if corners.len() < 3 { fail Error { message: move bad } }
+                let flat = ps[corners[1].p].sub(ps[corners[0].p]).cross(ps[corners[2].p].sub(ps[corners[0].p])).normalize_or_zero()
+                let first = m.vertex_count()
+                for c in corners {
+                    let n = if c.n is .Some(k) { ns[k] } else { flat }
+                    let (u, v) = if c.t is .Some(k) { ts[k] } else { (0.0f32, 0.0f32) }
+                    m.vertex(ps[c.p], n, u, v)
+                }
+                for i in 1..corners.len().to_u32() - 1 { for k in [0u32, i, i + 1] { m.indices.push(first + k) } }
+            }
+            _ => {}
+        }
+    }
+    if m.indices.is_empty() { fail Error { message: "the .obj file has no faces" } }
+    m
+}

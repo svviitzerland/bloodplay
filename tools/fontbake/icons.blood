@@ -1,0 +1,101 @@
+/// Icons, drawn on a grid of 24 with a pen that is 1.9 wide.
+namespace fontbake
+
+/// Parts are separated by `;`. Numbers alone are a line through points. `c x y r` is a circle, `a x y r from to` a part of
+/// one in degrees, `f` a filled shape through points, and `d` the drop of the logo.
+const ICONS: [(str, str); 36] = [
+    ("drop", "d"),
+    ("cube", "12 3 20 7.5 20 16.5 12 21 4 16.5 4 7.5 12 3;4 7.5 12 12 20 7.5;12 12 12 21"),
+    ("sphere", "c 12 12 8.5;a 12 5.5 11 40 140"),
+    ("cylinder", "a 12 7 7 0 360;5 7 5 17;19 7 19 17;a 12 17 7 0 180"),
+    ("image", "4 5 20 5 20 19 4 19 4 5;4 16 9 11 13 15 16 12 20 16;c 15.5 8.6 0.9"),
+    ("mesh", "12 3 21 19 3 19 12 3;12 3 12 13 3 19;12 13 21 19"),
+    ("camera", "3 7 14 7 14 17 3 17 3 7;14 11 21 7.5 21 16.5 14 13"),
+    ("light", "a 12 10 6 130 410;8.3 14.7 9.5 17 14.5 17 15.7 14.7;10 20.5 14 20.5"),
+    ("zone", "4 8 4 4 8 4;16 4 20 4 20 8;20 16 20 20 16 20;8 20 4 20 4 16"),
+    ("empty", "c 12 12 2.5;12 3 12 6;12 18 12 21;3 12 6 12;18 12 21 12"),
+    ("code", "8 7 3 12 8 17;16 7 21 12 16 17;13.5 5 10.5 19"),
+    ("scene", "12 3.5 21 8.5 12 13.5 3 8.5 12 3.5;3 12.5 12 17.5 21 12.5;3 16.3 12 21.3 21 16.3"),
+    ("move", "12 3 12 21;3 12 21 12;9.5 5.5 12 3 14.5 5.5;9.5 18.5 12 21 14.5 18.5;5.5 9.5 3 12 5.5 14.5;18.5 9.5 21 12 18.5 14.5"),
+    ("turn", "a 12 12 8 -30 250;20.5 3.5 19.5 8.5 14.5 7.8"),
+    ("size", "4 13.5 4 20 10.5 20;13.5 4 20 4 20 10.5;4 20 20 4"),
+    ("play", "f 7.5 4.5 20 12 7.5 19.5"),
+    ("stop", "f 6 6 18 6 18 18 6 18"),
+    ("pause", "f 6 5 10 5 10 19 6 19;f 14 5 18 5 18 19 14 19"),
+    ("plus", "12 5 12 19;5 12 19 12"),
+    ("close", "6.5 6.5 17.5 17.5;17.5 6.5 6.5 17.5"),
+    ("search", "c 10.5 10.5 6.5;15.3 15.3 20.5 20.5"),
+    ("eye", "2 12 5.5 8 12 5.5 18.5 8 22 12 18.5 16 12 18.5 5.5 16 2 12;c 12 12 2.8"),
+    ("eye_off", "2 12 5.5 8 12 5.5 18.5 8 22 12 18.5 16 12 18.5 5.5 16 2 12;4 20 20 4"),
+    ("down", "6.5 9.5 12 15 17.5 9.5"),
+    ("right", "9.5 6.5 15 12 9.5 17.5"),
+    ("folder", "3 5.5 9.5 5.5 11.5 8 21 8 21 19 3 19 3 5.5"),
+    ("film", "3 5 21 5 21 19 3 19 3 5;8 5 8 19;16 5 16 19;3 12 8 12;16 12 21 12"),
+    ("console", "4 6 10 12 4 18;12 18 20 18"),
+    ("key", "f 12 4 20 12 12 20 4 12"),
+    ("sound", "4 9 8 9 13 5 13 19 8 15 4 15 4 9;a 12.5 12 5 -45 45;a 12.5 12 8.5 -45 45"),
+    ("trash", "4 7 20 7;9 7 9.5 4 14.5 4 15 7;6 7 7 20 17 20 18 7"),
+    ("copy", "9 9 20 9 20 20 9 20 9 9;15.5 9 15.5 4 4 4 4 15.5 9 15.5"),
+    ("undo", "8 4.5 4 8.5 8 12.5;4 8.5 14 8.5;a 14 14 5.5 -90 90;14 19.5 9 19.5"),
+    ("redo", "16 4.5 20 8.5 16 12.5;20 8.5 10 8.5;a 10 14 5.5 90 270;10 19.5 15 19.5"),
+    ("warning", "12 4 21.5 20 2.5 20 12 4;12 10 12 14.5;12 16.9 12 17"),
+    ("sliders", "4 7 6.5 7;11.5 7 20 7;c 9 7 2.5;4 17 12.5 17;17.5 17 20 17;c 15 17 2.5"),
+]
+
+/// Lines to draw with a pen, and lines around what is filled, in pixels.
+struct Icon { strokes: Vec<Line> = [], fills: Vec<Vec<Line>> = [] }
+
+priv fn arc(mut out: Vec<Line>, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    let steps: u64 = 40
+    for i in 0..steps {
+        let a = (from + (to - from) * i.to_f32() / steps.to_f32()) * std.f32.PI / 180.0
+        let b = (from + (to - from) * (i + 1).to_f32() / steps.to_f32()) * std.f32.PI / 180.0
+        out.push(Line { ax: x + r * std.f32.cos(a), ay: y + r * std.f32.sin(a), bx: x + r * std.f32.cos(b), by: y + r * std.f32.sin(b) })
+    }
+}
+
+fn icon_of(text: str) -> Icon {
+    let icon = Icon {}
+    for part in text.split(";") {
+        let n: Vec<f32> = []
+        let kind = "l"
+        for word in part.split(" ") {
+            if word.is_empty() { continue }
+            if word.byte(0) >= 'a' && word.byte(0) <= 'z' { kind = word.clone() } else { n.push((std.num.parse_f64(word) ?? 0.0).to_f32()) }
+        }
+        match kind {
+            "c" => arc(mut icon.strokes, n[0], n[1], n[2], 0.0, 360.0)
+            "a" => arc(mut icon.strokes, n[0], n[1], n[2], n[3], n[4])
+            "d" => {
+                // Two straight sides that touch a circle, and the rest of the circle.
+                let lines: Vec<Line> = []
+                arc(mut lines, 12.0, 14.8, 6.7, -29.0, 209.0)
+                let (a, b) = (lines[0], lines[lines.len() - 1])
+                lines.push(Line { ax: b.bx, ay: b.by, bx: 12.0, by: 1.8 })
+                lines.push(Line { ax: 12.0, ay: 1.8, bx: a.ax, by: a.ay })
+                icon.fills.push(lines)
+            }
+            _ => {
+                let lines: Vec<Line> = []
+                let i: u64 = 0
+                while i + 3 < n.len() {
+                    lines.push(Line { ax: n[i], ay: n[i + 1], bx: n[i + 2], by: n[i + 3] })
+                    i += 2
+                }
+                if kind == "f" {
+                    lines.push(Line { ax: n[n.len() - 2], ay: n[n.len() - 1], bx: n[0], by: n[1] })
+                    icon.fills.push(lines)
+                } else { for l in lines { icon.strokes.push(l) } }
+            }
+        }
+    }
+    icon
+}
+
+/// The signed distance to an icon, in units of its grid.
+fn icon_distance(icon: Icon, x: f32, y: f32) -> f32 {
+    let d: f32 = -1000.0
+    if !icon.strokes.is_empty() { d = 0.95 - std.f32.abs(distance(icon.strokes, x, y)) }
+    for f in icon.fills { d = std.f32.max(d, distance(f, x, y) + 0.6) }
+    d
+}

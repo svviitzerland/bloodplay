@@ -1,0 +1,23 @@
+{
+  "settings": {"sky_top": "#120d1c", "sky_bottom": "#4a2338", "sun": [0.5, 0.8, 0.3], "sun_color": "#c9b8ff", "sun_power": 1.2, "ambient": 0.7, "fog": 0.01, "bloom": 0.8},
+  "entities": [
+    {"name": "player", "tags": "player", "shape": "capsule", "visible": false, "pos": [0, 1.2, 9], "scale": [0.8, 0.9, 0.8], "body": "dynamic", "friction": 0, "lock": "rot", "script": "scripts/player.lua", "vars": {"speed": 8, "hp": 5}},
+    {"name": "eye", "camera": "persp", "fov": 75, "pos": [0, 1.9, 9]},
+    {"name": "floor", "shape": "box", "pos": [0, -0.5, 0], "scale": [36, 1, 36], "color": "#33303c", "rough": 0.5, "body": "static"},
+    {"name": "waves", "script": "scripts/waves.lua"},
+    {"name": "altar", "shape": "cylinder", "pos": [0, 0.5, 0], "scale": [3, 1, 3], "color": "#7c2338", "body": "static", "rough": 0.3},
+    {"name": "altar light", "shape": "sphere", "pos": [0, 2.6, 0], "scale": [0.6, 0.6, 0.6], "color": "#ff3050", "glow": 4, "light": 9, "range": 20},
+    {"name": "wall 1", "shape": "box", "pos": [0, 2, -18], "scale": [36, 5, 1], "color": "#4a4152", "body": "static"},
+    {"name": "wall 2", "shape": "box", "pos": [0, 2, 18], "scale": [36, 5, 1], "color": "#4a4152", "body": "static"},
+    {"name": "wall 3", "shape": "box", "pos": [-18, 2, 0], "scale": [1, 5, 36], "color": "#4a4152", "body": "static"},
+    {"name": "wall 4", "shape": "box", "pos": [18, 2, 0], "scale": [1, 5, 36], "color": "#4a4152", "body": "static"},
+    {"name": "pillar 1", "shape": "cylinder", "pos": [-9, 2.5, -9], "scale": [1.6, 5, 1.6], "color": "#d8c3bd", "body": "static"},
+    {"name": "torch 1", "shape": "sphere", "pos": [-7.2, 3.2, -7.2], "scale": [0.25, 0.25, 0.25], "color": "#ffb060", "glow": 5, "light": 5, "range": 11},
+    {"name": "pillar 2", "shape": "cylinder", "pos": [9, 2.5, -9], "scale": [1.6, 5, 1.6], "color": "#d8c3bd", "body": "static"},
+    {"name": "torch 2", "shape": "sphere", "pos": [7.2, 3.2, -7.2], "scale": [0.25, 0.25, 0.25], "color": "#ffb060", "glow": 5, "light": 5, "range": 11},
+    {"name": "pillar 3", "shape": "cylinder", "pos": [-9, 2.5, 8], "scale": [1.6, 5, 1.6], "color": "#d8c3bd", "body": "static"},
+    {"name": "torch 3", "shape": "sphere", "pos": [-7.2, 3.2, 6.4], "scale": [0.25, 0.25, 0.25], "color": "#ffb060", "glow": 5, "light": 5, "range": 11},
+    {"name": "pillar 4", "shape": "cylinder", "pos": [9, 2.5, 8], "scale": [1.6, 5, 1.6], "color": "#d8c3bd", "body": "static"},
+    {"name": "torch 4", "shape": "sphere", "pos": [7.2, 3.2, 6.4], "scale": [0.25, 0.25, 0.25], "color": "#ffb060", "glow": 5, "light": 5, "range": 11}
+  ]
+}

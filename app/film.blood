@@ -1,0 +1,110 @@
+/// Films: the timeline drawn picture by picture, however long each takes, and packed with ffmpeg.
+namespace bloodplay
+
+priv struct Cue { name: str, at: f64, volume: f32 }
+
+/// Runs ffmpeg and waits for it.
+priv fn ffmpeg(args: [str]) needs { Files } fails { Problem } {
+    let c = std.sys.command("ffmpeg")
+    for a in args { std.sys.arg(mut c, a) }
+    let _ = std.sys.Process.run(c) catch {
+        std.sys.IoError { .. } => fail Problem { message: "ffmpeg could not be started. Films need it: `brew install ffmpeg`" }
+        std.sys.Nonzero { .. } => fail Problem { message: "ffmpeg could not pack the sound" }
+    }
+}
+
+fn film(args: [str]) needs { Files } fails { Problem } {
+    if args.len() < 3 { fail Problem { message: "say which game and where to: bloodplay film DIR OUT.mp4" } }
+    let (root, out) = (args[1].clone(), args[2].clone())
+    let (width, height) = size_of(option(args, "--size") ?? "1920x1080")?
+    if height % 2 != 0 { fail Problem { message: "a video needs an even height" } }
+    let fps = std.num.parse_u64(option(args, "--fps") ?? "30") ?? 0
+    if fps == 0 || 60 % fps != 0 { fail Problem { message: "--fps is a number that divides 60, such as 60, 30, 20 or 12" } }
+    let p = Project.open(root, option(args, "--scene") ?? MAIN_SCENE)?
+    p.sim.aspect = width.to_f32() / height.to_f32()
+    let asked: Option<f64> = if option(args, "--seconds") is .Some(s) { try { std.num.parse_f64(s)? } } else { .None }
+    let seconds = asked ?? p.sim.scene.timeline.length
+    if !(seconds > 0.0 && seconds <= 7200.0) { fail Problem { message: "the scene has no timeline. Make one, or say how long with --seconds" } }
+
+    let folders: Vec<str> = [x.clone() for x in out.split("/")]
+    let folder = joined(folders[..folders.len() - 1], "/")
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder) ?? () }
+    let silent = "$out.part.mp4"
+    let c = std.sys.command("ffmpeg")
+    for a in ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "${width}x$height", "-r", "$fps", "-i", "-", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", silent.clone()] { std.sys.arg(mut c, a) }
+    c.stdout = .Null
+    c.stderr = .Inherit
+    let pipe = std.sys.spawn_stdin(c) catch { std.sys.IoError { .. } => fail Problem { message: "ffmpeg could not be started. Films need it: `brew install ffmpeg`" } }
+    let cues: Vec<Cue> = []
+    match try { draw_film(mut p, mut pipe, seconds, fps, width.to_u32(), height.to_u32(), mut cues)? } {
+        .Err(why) => {
+            std.sys.PipeChild.abort(move pipe)
+            std.sys.Fs.remove(silent) ?? ()
+            fail why
+        }
+        .Ok(_) => {}
+    }
+    let done = std.sys.PipeChild.close_exit(move pipe) catch { std.sys.IoError { .. } => fail Problem { message: "ffmpeg stopped too early" } }
+    if !(done is .Code(code) && code == 0) { fail Problem { message: "ffmpeg could not make the video" } }
+    add_sound(p, cues, silent, out)?
+    for line in p.problems() { print("wrong  $line") }
+    print("$out: $seconds seconds, ${width}x$height, $fps pictures a second, ${cues.len()} sounds")
+}
+
+priv fn draw_film(mut p: Project, mut pipe: std.sys.PipeChild, seconds: f64, fps: u64, width: u32, height: u32, mut cues: Vec<Cue>) needs { Files } fails { Problem } {
+    let m = Machine.open() catch { bgpu.Error { message, .. } => fail Problem { message: "there is no graphics device: $message" } }
+    defer m.close()
+    let r = render.Renderer.new(m.device, .Rgba8Unorm, p.root)
+    p.play()
+    let count = (seconds * fps.to_f64() + 0.5).to_u64()
+    for n in 0..count {
+        for _ in 0..60 / fps {
+            let ends = p.tick()
+            p.sim.end_tick()
+            for s in p.sim.sounds { cues.push(Cue { name: s.name.clone(), at: p.sim.time, volume: s.volume }) }
+            p.sim.sounds.clear()
+            p.sim.commands.clear()
+            if ends { return }
+        }
+        let picture = r.picture_of(m.device, p.sim.frame(), width, height) catch { bgpu.Error { message, .. } => fail Problem { message: "drawing failed: $message" } }
+        pipe.write_all(picture.pixels) catch { std.sys.IoError { .. } => fail Problem { message: "ffmpeg stopped too early" } }
+        if n % (fps * 5) == 0 && n > 0 { std.sys.Stdio.eprintln("${n / fps} of $seconds seconds") }
+    }
+    for x in r.problems { p.sim.fault(x) }
+}
+
+/// Puts each sound where it was heard.
+priv fn add_sound(p: Project, cues: [Cue], silent: str, out: str) needs { Files } fails { Problem } {
+    let args: Vec<str> = ["-y", "-loglevel", "error", "-i", silent.clone()]
+    let (filter, inputs) = ("", "")
+    let made: Vec<str> = []
+    let n: u64 = 0
+    for c in cues {
+        // ffmpeg opens each as a file.
+        if n >= 200 { break }
+        let path = "$out.${c.name}.wav"
+        if c.name.ends_with(".wav") {
+            if !safe_path(c.name) { continue }
+            path = "${p.root}/${c.name}"
+        } else if !made.contains(path) {
+            let .Some(wav) = wav_of(c.name) else { continue }
+            std.sys.Fs.write(path, wav) catch { _ => continue }
+            made.push(path.clone())
+        }
+        n += 1
+        args.push("-i")
+        args.push(path)
+        let ms = (c.at * 1000.0).to_u64()
+        filter.push("[$n:a]aresample=48000,adelay=$ms|$ms,volume=${c.volume}[a$n];")
+        inputs.push("[a$n]")
+    }
+    if n == 0 {
+        std.sys.Fs.rename(silent, out) catch { std.sys.IoError { .. } => fail Problem { message: "$out could not be written" } }
+        return
+    }
+    for a in ["-filter_complex", "$filter${inputs}amix=inputs=$n:normalize=0,apad[out]", "-map", "0:v", "-map", "[out]", "-c:v", "copy", "-c:a", "aac", "-shortest", out.clone()] { args.push(a.clone()) }
+    let packed = try { ffmpeg(args)? }
+    std.sys.Fs.remove(silent) ?? ()
+    for f in made { std.sys.Fs.remove(f) ?? () }
+    if packed is .Err(why) { fail why }
+}

@@ -1,0 +1,291 @@
+/// The Lua side of the scripting API. It turns the host's plain functions into entities, vectors and timers.
+namespace engine
+
+pub const PRELUDE: str = r#"
+local PROPS = {}
+for _, n in ipairs(_props()) do PROPS[n] = true end
+local unpack = unpack
+
+-- Vectors ------------------------------------------------------------------
+local V = {}
+V.__index = V
+function vec(x, y, z) return setmetatable({ x = x or 0, y = y or 0, z = z or 0 }, V) end
+function V.__add(a, b) return vec(a.x + b.x, a.y + b.y, a.z + b.z) end
+function V.__sub(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+function V.__mul(a, b)
+  if type(a) == "number" then return vec(a * b.x, a * b.y, a * b.z) end
+  if type(b) == "number" then return vec(a.x * b, a.y * b, a.z * b) end
+  return vec(a.x * b.x, a.y * b.y, a.z * b.z)
+end
+function V.__div(a, s) return vec(a.x / s, a.y / s, a.z / s) end
+function V.__unm(a) return vec(-a.x, -a.y, -a.z) end
+function V.__eq(a, b) return a.x == b.x and a.y == b.y and a.z == b.z end
+function V.__tostring(a) return string.format("(%.2f, %.2f, %.2f)", a.x, a.y, a.z) end
+function V:len() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
+function V:norm() local l = self:len(); if l == 0 then return vec() end return vec(self.x / l, self.y / l, self.z / l) end
+function V:dot(b) return self.x * b.x + self.y * b.y + self.z * b.z end
+function V:cross(b) return vec(self.y * b.z - self.z * b.y, self.z * b.x - self.x * b.z, self.x * b.y - self.y * b.x) end
+
+-- Numbers ------------------------------------------------------------------
+function clamp(x, lo, hi) return math.max(lo, math.min(hi, x)) end
+function lerp(a, b, t) return a + (b - a) * t end
+function sign(x) if x > 0 then return 1 elseif x < 0 then return -1 end return 0 end
+function rand(a, b)
+  local r = _rand()
+  if a == nil then return r end
+  if type(a) == "table" then return a[math.floor(r * #a) + 1] end
+  if b == nil then a, b = 0, a end
+  return a + (b - a) * r
+end
+
+-- Entities -----------------------------------------------------------------
+-- A table for each entity. Properties go to the engine; anything else is the script's own and stays in the table.
+local ENTS, E = {}, {}
+local MT = {}
+function MT.__index(t, k)
+  if PROPS[k] then
+    local a, b, c = _get(t.id, k)
+    if c then return vec(a, b, c) end
+    return a
+  end
+  return E[k]
+end
+function MT.__newindex(t, k, v)
+  if PROPS[k] then _set(t.id, k, v) else rawset(t, k, v) end
+end
+function MT.__tostring(t) return "entity " .. tostring(t.name) end
+function MT.__eq(a, b) return a.id == b.id end
+
+local function wrap(id)
+  if not id then return nil end
+  local e = ENTS[id]
+  if e then return e end
+  e = setmetatable({ id = id }, MT)
+  for _, p in ipairs(_vars(id)) do
+    if p[4] ~= nil then rawset(e, p[1], vec(p[2], p[3], p[4])) else rawset(e, p[1], p[2]) end
+  end
+  ENTS[id] = e
+  return e
+end
+
+function find(name) return wrap(_find(name)) end
+function all(tag) local out = {}; for i, id in ipairs(_all(tag or "")) do out[i] = wrap(id) end; return out end
+function spawn(t) return wrap(_spawn(t)) end
+function destroy(e) if e then _destroy(e.id) end end
+
+function E:destroy() _destroy(self.id) end
+function E:alive() return _alive(self.id) end
+function E:has(tag) return _has(self.id, tag) end
+function E:push(x, y, z) if type(x) == "table" then x, y, z = x.x, x.y, x.z end _push(self.id, x, y or 0, z or 0) end
+function E:spin(x, y, z) _spin(self.id, x or 0, y or 0, z or 0) end
+function E:forward() local r = math.rad(self.yaw); return vec(-math.sin(r), 0, -math.cos(r)) end
+function E:right() local r = math.rad(self.yaw); return vec(math.cos(r), 0, -math.sin(r)) end
+function E:dist(o) return (self.pos - (o.pos or o)):len() end
+function E:look_at(o)
+  local d = (o.pos or o) - self.pos
+  local flat = math.sqrt(d.x * d.x + d.z * d.z)
+  self.rot = { math.deg(math.atan2(d.y, flat)), math.deg(math.atan2(-d.x, -d.z)), 0 }
+end
+function E:move_to(o, speed)
+  local d = (o.pos or o) - self.pos
+  local l = d:len()
+  if l < 0.001 then return true end
+  self.pos = self.pos + d * (math.min(speed * DT, l) / l)
+  return l <= speed * DT
+end
+-- True if something solid is just below, seen from the middle and from both sides.
+function E:grounded()
+  local p, s = self.pos, self.scale
+  local half = s.y * 0.5
+  if self.shape == "capsule" then half = s.y end
+  for _, o in ipairs({ 0, -0.4, 0.4 }) do
+    if _raycast(p.x + o * s.x, p.y, p.z, 0, -1, 0, half + 0.12, self.id) then return true end
+  end
+  return false
+end
+
+-- World --------------------------------------------------------------------
+function raycast(from, dir, distance, skip)
+  local id, x, y, z, nx, ny, nz, d = _raycast(from.x, from.y, from.z, dir.x, dir.y, dir.z, distance or 100, skip and skip.id or 0)
+  if not id then return nil end
+  return { entity = wrap(id), pos = vec(x, y, z), normal = vec(nx, ny, nz), distance = d }
+end
+function burst(p, o)
+  o = o or {}
+  _burst(p.x, p.y, p.z, o.count or 20, o.color or '#ffffff', o.speed or 6, o.size or 0.15, o.life or 0.8)
+end
+function sound(name, volume) _sound(name, volume or 1) end
+play = sound
+function shake(amount) _shake(amount or 0.5) end
+function time() return _time() end
+function setting(name, value)
+  if value ~= nil then _setting(name, value) return end
+  local a, b, c = _setting(name)
+  if c then return vec(a, b, c) end
+  return a
+end
+function cutscene() _timeline("roll") end
+function in_cutscene() return _timeline("get").rolling end
+function load_scene(path) _command("scene", path) end
+function restart() _command("restart", "") end
+function quit() _command("quit", "") end
+
+-- Input --------------------------------------------------------------------
+function key(k) return _key(k, 0) end
+function pressed(k) return _key(k, 1) end
+function released(k) return _key(k, 2) end
+function axis(neg, pos) return (_key(pos, 0) and 1 or 0) - (_key(neg, 0) and 1 or 0) end
+function mouse() local x, y, dx, dy, w = _mouse(); return { x = x, y = y, dx = dx, dy = dy, wheel = w } end
+
+-- Screen: 720 units high -----------------------------------------------------
+log = print
+function rect(x, y, w, h, color, alpha, radius) _rect(x, y, w, h, color or '#ffffff', alpha or 1, radius or 0, 0) end
+function outline(x, y, w, h, color, alpha, radius, width) _rect(x, y, w, h, color or '#ffffff', alpha or 1, radius or 0, -(width or 1)) end
+function shadow(x, y, w, h, radius, soft, alpha) _rect(x, y, w, h, '#000000', alpha or 0.4, radius or 0, soft or 20) end
+function icon(name, x, y, size, color, alpha) _icon(name, x, y, size or 16, color or '#ffffff', alpha or 1) end
+function clip(x, y, w, h) if x then _clip(x, y, w, h) else _clip() end end
+function line(x0, y0, x1, y1, color, width, alpha) _line(x0, y0, x1, y1, color or '#ffffff', width or 2, alpha or 1) end
+function text(s, x, y, size, color, align, alpha, bold) _text(tostring(s), x, y, size or 20, color or '#ffffff', align or "left", alpha or 1, bold or 0) end
+function text_width(s, size) return _text_width(tostring(s), size or 20) end
+function screen() return _screen(), 720 end
+function project(p) return _project(p.x, p.y, p.z) end
+function hover(x, y, w, h) local mx, my = _mouse(); return mx >= x and my >= y and mx < x + w and my < y + h end
+function button(label, x, y, w, h, color)
+  local over = hover(x, y, w, h)
+  rect(x, y, w, h, color or '#c2273a', over and 1 or 0.85, 8)
+  local size = math.min(h * 0.45, 24)
+  text(label, x + w / 2, y + (h - size * 1.25) / 2, size, '#ffffff', "center")
+  return over and _key("mouse1", 1)
+end
+
+function lock_mouse(on) _command("mouse", on == false and "free" or "lock") end
+
+-- For editor.lua --------------------------------------------------------------
+ed = {
+  state = function() return _state() end,
+  entities = function() return _entities() end,
+  props = function() return _schema("entity") end,
+  settings = function() return _schema("settings") end,
+  files = function() return _files() end,
+  typed = function() return _typed() end,
+  get = function(id, prop) local a, b, c = _get(id, prop); if c then return { a, b, c } end return a end,
+  set = function(id, prop, v) _set(id, prop, v) end,
+  setting = function(name, v) if v ~= nil then _setting(name, v) return end local a, b, c = _setting(name); if c then return { a, b, c } end return a end,
+  select = function(id) _select(id or 0) end,
+  pick = function(x, y) return (_pick(x, y)) end,
+  mark = function() _mark() end,
+  undo = function() _undo("undo") end,
+  redo = function() _undo("redo") end,
+  run = function(what, arg) _command(what, arg or "") end,
+  timeline = function() return _timeline("get") end,
+  seek = function(t) _timeline("seek", t) end,
+  length = function(t) _timeline("length", t) end,
+  key = function(entity, prop, at, v) if v == nil then _timeline("key", entity, prop, at) else _timeline("key", entity, prop, at, v) end end,
+  unkey = function(entity, prop, at) _timeline("unkey", entity, prop, at) end,
+  move_key = function(entity, prop, at, to) _timeline("move", entity, prop, at, to) end,
+  camera = function(x, y, z, pitch, yaw) if x == nil then return _camera() end if x == false then _camera(false) return end _camera(x, y, z, pitch, yaw) end,
+}
+
+-- Timers -------------------------------------------------------------------
+local TIMERS = {}
+function after(seconds, fn) TIMERS[#TIMERS + 1] = { at = _time() + seconds, fn = fn } end
+function every(seconds, fn) TIMERS[#TIMERS + 1] = { at = _time() + seconds, fn = fn, again = seconds } end
+
+-- Scripts ------------------------------------------------------------------
+local MODS, INSTS = {}, {}
+_WHO = ""
+function _module(path, make)
+  local ok, m = pcall(make)
+  if ok then MODS[path] = m; for _, i in ipairs(INSTS) do if i.path == path then i.broken = nil end end
+  else _error(path .. ": " .. tostring(m)) end
+end
+
+local function run(inst, name, ...)
+  if inst.broken then return end
+  local m = MODS[inst.path]
+  if not m then
+    inst.broken = true
+    _error(inst.path .. ": there is no such script (used by \"" .. tostring(inst.self.name) .. "\")")
+    return
+  end
+  if not m[name] then return end
+  _WHO = inst.path .. ": " .. name
+  local ok, err = pcall(m[name], inst.self, ...)
+  if not ok then
+    inst.broken = true
+    _error(inst.path .. ": in " .. name .. "() of \"" .. tostring(_get(inst.self.id, "name")) .. "\": " .. tostring(err))
+  end
+end
+
+local function sweep()
+  local gone = _gone()
+  if #gone == 0 then return end
+  local dead = {}
+  for _, id in ipairs(gone) do dead[id] = true; ENTS[id] = nil end
+  local keep = {}
+  for _, i in ipairs(INSTS) do if not dead[i.self.id] then keep[#keep + 1] = i end end
+  INSTS = keep
+end
+
+function _reset() ENTS, INSTS, TIMERS = {}, {}, {} end
+
+function _update(dt)
+  DT = dt
+  for _, id in ipairs(_fresh()) do
+    if _alive(id) then
+      local inst = { self = wrap(id), path = _get(id, "script") }
+      for n, old in ipairs(INSTS) do if old.self.id == id then table.remove(INSTS, n) break end end
+      INSTS[#INSTS + 1] = inst
+      run(inst, "start")
+    end
+  end
+  local now, due = _time(), {}
+  local keep = {}
+  for _, t in ipairs(TIMERS) do
+    if now >= t.at then due[#due + 1] = t; if t.again then t.at = t.at + t.again; keep[#keep + 1] = t end
+    else keep[#keep + 1] = t end
+  end
+  TIMERS = keep
+  for _, t in ipairs(due) do
+    local ok, err = pcall(t.fn)
+    if not ok then t.fn = function() end; _error("timer: " .. tostring(err)) end
+  end
+  for i = 1, #INSTS do local inst = INSTS[i]; if _alive(inst.self.id) then run(inst, "update", dt) end end
+  sweep()
+end
+
+function _after_physics()
+  for _, name in ipairs(_calls()) do
+    if type(_G[name]) == "function" then
+      local ok, err = pcall(_G[name])
+      if not ok then _error("timeline: in " .. name .. "(): " .. tostring(err)) end
+    else _error("timeline: there is no global function " .. name) end
+  end
+  for _, h in ipairs(_hits()) do
+    if _alive(h[1]) and _alive(h[2]) then
+      local a, b = wrap(h[1]), wrap(h[2])
+      for i = 1, #INSTS do
+        local inst = INSTS[i]
+        if inst.self.id == a.id and _alive(b.id) then run(inst, "hit", b)
+        elseif inst.self.id == b.id and _alive(a.id) then run(inst, "hit", a) end
+      end
+    end
+  end
+  for i = 1, #INSTS do local inst = INSTS[i]; if _alive(inst.self.id) then run(inst, "draw") end end
+  sweep()
+end
+
+-- Runs a script that belongs to no entity, such as the editor.
+function _tool(path, dt)
+  DT = dt
+  local m = MODS[path]
+  if not m or m.broken then return end
+  _WHO = path
+  for _, name in ipairs({ "update", "draw" }) do
+    if m[name] then
+      local ok, err = pcall(m[name], dt)
+      if not ok then m.broken = true; _error(path .. ": in " .. name .. "(): " .. tostring(err)) return end
+    end
+  end
+end
+"#

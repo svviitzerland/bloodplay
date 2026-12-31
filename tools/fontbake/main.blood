@@ -1,0 +1,135 @@
+/// `blood run fontbake.main -- FONT.ttf OUT.blood`
+namespace fontbake
+
+const EM: f32 = 40.0
+const PAD: f32 = 5.0
+const WIDTH: u64 = 512
+
+@derive(Copy) struct Line { ax: f32, ay: f32, bx: f32, by: f32 }
+
+/// Collects an outline as straight lines, in pixels with Y down.
+struct Lines { lines: Vec<Line> = [], x: f32 = 0.0, y: f32 = 0.0, sx: f32 = 0.0, sy: f32 = 0.0, k: f32 }
+fn Lines.to(mut s: Lines, x: f32, y: f32) {
+    s.lines.push(Line { ax: s.x, ay: s.y, bx: x, by: y })
+    s.x = x
+    s.y = y
+}
+impl text.font.OutlineSink for Lines {
+    fn move_to(mut s: Lines, x: f32, y: f32) {
+        s.x = x * s.k
+        s.y = -y * s.k
+        s.sx = s.x
+        s.sy = s.y
+    }
+    fn line_to(mut s: Lines, x: f32, y: f32) { s.to(x * s.k, -y * s.k) }
+    fn quad_to(mut s: Lines, cx: f32, cy: f32, x: f32, y: f32) {
+        let (x0, y0, x1, y1, x2, y2) = (s.x, s.y, cx * s.k, -cy * s.k, x * s.k, -y * s.k)
+        for i in 1..=8u64 {
+            let t = i.to_f32() / 8.0
+            let r = 1.0 - t
+            s.to(r * r * x0 + 2.0 * r * t * x1 + t * t * x2, r * r * y0 + 2.0 * r * t * y1 + t * t * y2)
+        }
+    }
+    fn cubic_to(mut s: Lines, _ax: f32, _ay: f32, _bx: f32, _by: f32, x: f32, y: f32) { s.to(x * s.k, -y * s.k) }
+    fn close(mut s: Lines) { s.to(s.sx, s.sy) }
+}
+
+/// The signed distance to the outline, positive inside.
+fn distance(lines: [Line], x: f32, y: f32) -> f32 {
+    let best: f32 = 1.0e9
+    let winding: i64 = 0
+    for l in lines {
+        let (dx, dy) = (l.bx - l.ax, l.by - l.ay)
+        let len = dx * dx + dy * dy
+        let t = if len > 0.0 { std.f32.clamp(((x - l.ax) * dx + (y - l.ay) * dy) / len, 0.0, 1.0) } else { 0.0 }
+        let (ex, ey) = (x - l.ax - dx * t, y - l.ay - dy * t)
+        best = std.f32.min(best, ex * ex + ey * ey)
+        let side = dx * (y - l.ay) - (x - l.ax) * dy
+        if l.ay <= y && l.by > y && side > 0.0 { winding += 1 }
+        if l.ay > y && l.by <= y && side < 0.0 { winding -= 1 }
+    }
+    let d = std.f32.sqrt(best)
+    if winding != 0 { d } else { -d }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, text.font.Error } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: fontbake FONT.ttf OUT.blood")
+        return
+    }
+    let bytes = std.sys.Fs.read(args[0])?
+    let face = text.font.Face.from_bytes(bytes)?
+    let k = EM / face.metrics().units_per_em.to_f32()
+    let scratch = text.font.Scratch.new()
+    let atlas: Vec<u8> = []
+    let table = ""
+    let (px, py, row): (u64, u64, u64) = (0, 0, 0)
+    for code in 32..127u32 {
+        let gid = face.glyph_id(code) ?? text.font.GlyphId.from_u16(0)
+        let sink = Lines { k }
+        face.outline_into(gid, mut scratch, mut sink)?
+        let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+        for l in sink.lines {
+            x0 = std.f32.min(x0, l.bx)
+            y0 = std.f32.min(y0, l.by)
+            x1 = std.f32.max(x1, l.bx)
+            y1 = std.f32.max(y1, l.by)
+        }
+        let (w, h): (u64, u64) = (0, 0)
+        if !sink.lines.is_empty() {
+            x0 = std.f32.floor(x0 - PAD)
+            y0 = std.f32.floor(y0 - PAD)
+            w = std.f32.ceil(x1 + PAD - x0).to_u64()
+            h = std.f32.ceil(y1 + PAD - y0).to_u64()
+            if px + w > WIDTH {
+                px = 0
+                py += row
+                row = 0
+            }
+            row = std.num.max(row, h)
+            while atlas.len() < (py + row) * WIDTH { atlas.push(0) }
+            for j in 0..h { for i in 0..w {
+                let d = distance(sink.lines, x0 + i.to_f32() + 0.5, y0 + j.to_f32() + 0.5)
+                atlas[(py + j) * WIDTH + px + i] = (std.f32.clamp(0.5 + d / (2.0 * PAD), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            } }
+        } else {
+            x0 = 0.0
+            y0 = 0.0
+        }
+        let advance = face.advance_width(gid).to_f32() * k / EM
+        table.push("    Glyph { advance: ${advance}, x: ${x0 / EM}, y: ${y0 / EM}, u: $px, v: $py, w: $w, h: $h },\n")
+        px += w
+    }
+    // An icon fills its em, with room for the distances around it.
+    let unit = EM / 24.0
+    let side = (EM + 2.0 * PAD).to_u64()
+    let names = ""
+    for (name, drawing) in ICONS {
+        let icon = icon_of(drawing)
+        if px + side > WIDTH {
+            px = 0
+            py += row
+            row = 0
+        }
+        row = std.num.max(row, side)
+        while atlas.len() < (py + row) * WIDTH { atlas.push(0) }
+        for j in 0..side { for i in 0..side {
+            let d = icon_distance(icon, (i.to_f32() + 0.5 - PAD) / unit, (j.to_f32() + 0.5 - PAD) / unit) * unit
+            atlas[(py + j) * WIDTH + px + i] = (std.f32.clamp(0.5 + d / (2.0 * PAD), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        } }
+        table.push("    Glyph { advance: 1.0, x: ${-PAD / EM}, y: ${-PAD / EM}, u: $px, v: $py, w: $side, h: $side },\n")
+        names.push("\"$name\", ")
+        px += side
+    }
+    let height = atlas.len() / WIDTH
+    let packed = std.enc.base64_str(std.compress.gzip.compress(atlas), .Standard)
+    let out = "/// Made by tools/fontbake from Inter (SIL Open Font License 1.1). Do not edit.\nnamespace engine\n\n"
+    out.push("/// A character: its advance and the corner of its picture in ems from the pen, and where it is in the atlas, in pixels.\n")
+    out.push("@derive(Copy) pub struct Glyph { pub advance: f32, pub x: f32, pub y: f32, pub u: u32, pub v: u32, pub w: u32, pub h: u32 }\n\n")
+    out.push("pub const FONT_EM: f32 = 40.0\npub const FONT_WIDTH: u32 = $WIDTH\npub const FONT_HEIGHT: u32 = $height\n\n")
+    out.push("/// From the space to the tilde, then the icons.\npub const GLYPHS: [Glyph; ${95 + ICONS.len()}] = [\n$table]\n\npub const ICONS: [str; ${ICONS.len()}] = [$names]\n\n")
+    out.push("/// Distances to the outline, 128 on it, deflated and in base64.\npub const FONT_ATLAS: str = \"$packed\"\n")
+    std.sys.write_text(args[1], out)?
+    std.sys.Stdio.eprintln("$height rows, ${packed.len()} characters")
+}

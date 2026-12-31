@@ -1,0 +1,97 @@
+/// The graphics device, and drawing without a window.
+namespace bloodplay
+
+pub bundle Files = { bgpu.Gpu, bgpu_window.System, std.Log, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process }
+pub bundle Graphics = { bgpu.Gpu, std.Log, std.sys.Fs, std.sys.Env }
+
+linear struct Machine { instance: bgpu.Instance, adapter: bgpu.Adapter, device: bgpu.Device }
+
+fn Machine.open() -> Machine needs { Graphics } fails { bgpu.Error } {
+    let instance = bgpu.Instance.from_env()
+    let adapter = match try { instance.request_adapter_from_env()? } {
+        .Ok(a) => move a
+        .Err(e) => {
+            instance.close()
+            fail e
+        }
+    }
+    match try { adapter.request_device(required_limits: bgpu_types.Limits.downlevel_defaults().using_resolution(adapter.limits()))? } {
+        .Ok(device) => Machine { instance: move instance, adapter: move adapter, device: move device }
+        .Err(e) => {
+            adapter.close()
+            instance.close()
+            fail e
+        }
+    }
+}
+
+fn Machine.close(move m: Machine) needs { Graphics } {
+    let Machine { instance, adapter, device } = move m
+    device.close()
+    adapter.close()
+    instance.close()
+}
+
+/// A key held from one second to another.
+pub struct Press { pub key: str, pub from: f64, pub to: f64 }
+
+/// `right:0-1.5,space:0.5` as presses. Without an end a key is held for a tenth of a second.
+pub fn parse_presses(text: str) -> Vec<Press> fails { Problem } {
+    let out: Vec<Press> = []
+    for part in text.split(",") {
+        if part.trim().is_empty() { continue }
+        let sides: Vec<str> = [s.trim().clone() for s in part.split(":")]
+        let times: Vec<str> = if sides.len() == 2 { [s.trim().clone() for s in sides[1].split("-")] } else { [] }
+        let from: Option<f64> = if times.len() > 0 { try { std.num.parse_f64(times[0])? } } else { .None }
+        let .Some(at) = from else { fail Problem { message: "keys look like right:0-1.5,space:0.5" } }
+        let to: Option<f64> = if times.len() > 1 { try { std.num.parse_f64(times[1])? } } else { .Some(at + 0.1) }
+        out.push(Press { key: sides[0].clone(), from: at, to: to ?? at + 0.1 })
+    }
+    out
+}
+
+/// Holds the keys that are down at this time. `mouse@x/y` puts the pointer there, and `wheel@n` turns the wheel.
+priv fn hold(mut input: engine.Input, presses: [Press], now: f64) {
+    for k in presses {
+        let down = now >= k.from && now < k.to
+        if k.key.starts_with("mouse@") {
+            let at_text = k.key[6..].clone()
+            let at: Vec<str> = [s.clone() for s in at_text.split("/")]
+            if down && at.len() == 2 { input.point((std.num.parse_f64(at[0]) ?? 0.0).to_f32(), (std.num.parse_f64(at[1]) ?? 0.0).to_f32()) }
+        } else if k.key.starts_with("wheel@") {
+            if down { input.wheel = (std.num.parse_f64(k.key[6..]) ?? 0.0).to_f32() }
+        } else {
+            // A key can be pressed more than once, so any of its times holds it.
+            let held = down
+            for other in presses { if other.key == k.key && now >= other.from && now < other.to { held = true } }
+            input.key(k.key, held)
+        }
+    }
+}
+
+/// Plays without a window for some seconds, as if someone pressed the keys.
+pub fn Project.rehearse(mut p: Project, seconds: f64, presses: [Press]) needs { std.sys.Fs } {
+    let ticks = (std.f64.clamp(seconds, 0.0, 600.0) * 60.0 + 0.5).to_u64()
+    for _ in 0..ticks {
+        hold(mut p.sim.input, presses, p.sim.time)
+        let ends = p.tick()
+        p.sim.end_tick()
+        p.sim.sounds.clear()
+        p.sim.commands.clear()
+        if ends { return }
+    }
+}
+
+/// Uses the editor without a window, as if someone pressed the keys and clicked.
+pub fn Project.rehearse_editor(mut p: Project, mut tools: Tools, seconds: f64, presses: [Press]) needs { std.sys.Fs, std.sys.Process } {
+    // It learns what is there in the first turns.
+    let ticks = (std.f64.clamp(seconds, 0.0, 60.0) * 60.0 + 0.5).to_u64() + 2
+    for n in 0..ticks {
+        hold(mut p.sim.input, presses, n.to_f64() / 60.0)
+        let _ = p.tick()
+        tools.turn(mut p)
+        p.sim.end_tick()
+        p.sim.sounds.clear()
+        p.sim.commands.clear()
+    }
+}

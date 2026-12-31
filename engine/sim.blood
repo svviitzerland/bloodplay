@@ -1,0 +1,440 @@
+/// A running scene: entities, physics, input and effects. [[Sim.tick]] moves it by one sixtieth of a second.
+namespace engine
+
+pub const TICK: f32 = 0.016666667
+priv const NO_FILTER: bbox3d.QueryFilter = bbox3d.QueryFilter {}
+
+/// A place on the screen, in units of the UI.
+@derive(Copy) pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+/// What the person does. Keys are lower-case names: `a`, `7`, `space`, `left`, `mouse1`.
+pub struct Input {
+    pub down: Vec<str> = []
+    pub pressed: Vec<str> = []
+    pub released: Vec<str> = []
+    pub mouse: Point = Point {}
+    pub moved: Point = Point {}
+    pub wheel: f32 = 0.0
+}
+
+/// A key went down or up. Repeats of a key that is held do not count.
+pub fn Input.key(mut i: Input, name: str, down: bool) {
+    let held = i.down.contains(name)
+    if down && !held {
+        i.down.push(name.clone())
+        i.pressed.push(name.clone())
+    }
+    if !down && held {
+        i.down.retain { k => k != name }
+        i.released.push(name.clone())
+    }
+}
+pub fn Input.point(mut i: Input, x: f32, y: f32) {
+    i.moved = Point { x: i.moved.x + x - i.mouse.x, y: i.moved.y + y - i.mouse.y }
+    i.mouse = Point { x, y }
+}
+/// Forgets what only lasts for one tick.
+fn Input.settle(mut i: Input) {
+    i.pressed.clear()
+    i.released.clear()
+    i.moved = Point {}
+    i.wheel = 0.0
+}
+
+@derive(Copy) pub struct Particle { pub pos: math.Vec3, pub vel: math.Vec3, pub color: math.Vec3, pub size: f32, pub age: f32, pub life: f32 }
+
+@derive(Copy) pub struct Hit { pub id: u64, pub point: math.Vec3, pub normal: math.Vec3, pub distance: f32 }
+
+/// A camera of the editor's own, used while nothing plays.
+@derive(Copy) pub struct FreeCam { pub pos: math.Vec3 = math.Vec3 { x: 8.0, y: 6.0, z: 10.0 }, pub pitch: f32 = -24.0, pub yaw: f32 = 38.0, pub fov: f32 = 60.0 }
+
+pub struct Sound { pub name: str, pub volume: f32 }
+
+pub struct Sim {
+    pub scene: Scene = Scene {}
+    /// Where the scene came from, relative to the project.
+    pub scene_path: str = ""
+    pub playing: bool = false
+    pub paused: bool = false
+    pub time: f64 = 0.0
+    pub ticks: u64 = 0
+    pub input: Input = Input {}
+    pub ui: Ui = Ui {}
+    pub aspect: f32 = 1.7777778
+    pub particles: Vec<Particle> = []
+    pub shake: f32 = 0.0
+    pub free_cam: Option<FreeCam> = .None
+    pub grid: bool = false
+    /// The timeline: whether it runs, where it is, and what it shows.
+    pub rolling: bool = false
+    pub film_time: f64 = 0.0
+    pub cut: str = ""
+    pub caption: str = ""
+    pub fade: f32 = 0.0
+    pub calls: Vec<str> = []
+    pub selected: u64 = 0
+    /// For the host to play, show and carry out.
+    pub sounds: Vec<Sound> = []
+    pub log: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub commands: Vec<(str, str)> = []
+    /// Entities whose scripts have not started, and ids that are gone. The scripts take both.
+    pub fresh: Vec<u64> = []
+    pub gone: Vec<u64> = []
+    /// Paths of the project, for the editor.
+    pub files: Vec<str> = []
+    pub undo: Vec<str> = []
+    pub redo: Vec<str> = []
+    priv world: Option<bbox3d.World> = .None
+    priv hits: Vec<(u64, u64)> = []
+    priv random: u64 = 0x9E37_79B9_7F4A_7C15
+}
+
+pub fn Sim.new() -> Sim { Sim {} }
+
+/// A number from 0 to 1. The same scene and input give the same numbers.
+@overflow(wrap)
+pub fn Sim.rand(mut s: Sim) -> f32 {
+    let x = s.random
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s.random = x
+    (x >> 40).to_f32() / 16777216.0
+}
+
+pub fn Sim.say(mut s: Sim, line: str) { if s.log.len() < 1000 { s.log.push(line.clone()) } }
+pub fn Sim.fault(mut s: Sim, line: str) { if s.errors.len() < 100 && !s.errors.contains(line) { s.errors.push(line.clone()) } }
+
+/// Shows a scene without playing it.
+pub fn Sim.open(mut s: Sim, move scene: Scene) {
+    s.scene = move scene
+    s.playing = false
+    s.paused = false
+    s.time = 0.0
+    s.ticks = 0
+    s.particles.clear()
+    s.fresh.clear()
+    s.gone.clear()
+    s.hits.clear()
+    s.shake = 0.0
+    s.rolling = false
+    s.film_time = 0.0
+    s.cut = ""
+    s.caption = ""
+    s.fade = 0.0
+    s.calls.clear()
+    s.world = .None
+    for e in mut s.scene.entities {
+        e.body_id = .None
+        e.vel = math.Vec3.ZERO
+        e.quat = quat_of(e.rot)
+    }
+}
+
+/// Starts physics and scripts from the scene as it is.
+pub fn Sim.play(mut s: Sim) {
+    s.playing = true
+    s.random = 0x9E37_79B9_7F4A_7C15
+    match try { bbox3d.World.new(bbox3d.WorldDef { gravity: to_b3(s.scene.settings.gravity) })? } {
+        .Ok(w) => s.world = Option.Some(w)
+        .Err(_) => s.fault("physics could not start: the gravity is not usable")
+    }
+    for i in 0..s.scene.entities.len() {
+        s.make_body(i)
+        if !s.scene.entities[i].script.is_empty() { s.fresh.push(s.scene.entities[i].id) }
+    }
+    if s.scene.timeline.auto { s.roll() }
+}
+
+priv fn to_b3(v: math.Vec3) -> bbox3d.Vec3 { bbox3d.Vec3 { x: v.x, y: v.y, z: v.z } }
+priv fn from_b3(v: bbox3d.Vec3) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }
+priv fn to_pos(v: math.Vec3) -> bbox3d.Pos { bbox3d.Pos.new(v.x, v.y, v.z) }
+priv fn to_b3q(q: math.Quat) -> bbox3d.Quat { bbox3d.Quat.new(q.x, q.y, q.z, q.w).normalize() }
+
+/// Points of a prism or cone about the Y axis.
+priv fn round_points(scale: math.Vec3, top: f32) -> Vec<bbox3d.Vec3> {
+    let out: Vec<bbox3d.Vec3> = []
+    for i in 0..12u64 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / 12.0 * std.f32.TAU)
+        out.push(bbox3d.Vec3 { x: s * 0.5 * scale.x, y: -0.5 * scale.y, z: c * 0.5 * scale.z })
+        if top > 0.0 { out.push(bbox3d.Vec3 { x: s * 0.5 * scale.x, y: 0.5 * scale.y, z: c * 0.5 * scale.z }) }
+    }
+    if top <= 0.0 { out.push(bbox3d.Vec3 { x: 0.0, y: 0.5 * scale.y, z: 0.0 }) }
+    out
+}
+
+priv fn Sim.make_body(mut s: Sim, i: u64) {
+    let e = s.scene.entities[i].clone()
+    if e.body == 0 || e.dead { return }
+    let .Some(w) = std.mem.take(mut s.world) else { return }
+    let made = try { add_body(mut w, e)? }
+    s.world = Option.Some(move w)
+    match made {
+        .Ok(id) => s.scene.entities[i].body_id = .Some(id)
+        .Err(_) => s.fault("${e.name}: its size does not work for physics")
+    }
+}
+
+priv fn add_body(mut w: bbox3d.World, e: Entity) -> bbox3d.BodyId fails { bbox3d.WorldError } {
+    let size = e.scale.abs().max(math.Vec3.splat(0.01))
+    let body = w.create_body(bbox3d.BodyDef {
+        body_type: match e.body { 2 => .Dynamic, 3 => .Kinematic, 4 => .Kinematic, _ => .Static }
+        position: to_pos(e.pos)
+        rotation: to_b3q(e.quat)
+        linear_velocity: to_b3(e.vel)
+        linear_damping: e.damping
+        angular_damping: e.damping
+        gravity_scale: e.gravity
+        user_data: e.id
+        fixed_rotation: e.lock != 0
+        // A script that steers a body expects it to answer at once.
+        enable_sleep: e.script.is_empty()
+    })?
+    let def = bbox3d.ShapeDef {
+        user_data: e.id
+        density: e.density
+        material: bbox3d.SurfaceMaterial { friction: e.friction, restitution: e.bounce }
+        is_sensor: e.body == 4
+        enable_sensor_events: true
+        enable_contact_events: true
+    }
+    match e.shape {
+        2 => {
+            let r = 0.5 * std.f32.max(size.x, std.f32.max(size.y, size.z))
+            let _ = w.create_sphere(body, def, bbox3d.Sphere { center: bbox3d.Vec3 {}, radius: r })?
+        }
+        3 => {
+            let r = 0.5 * std.f32.max(size.x, size.z)
+            let half = std.f32.max(size.y - r, 0.005)
+            let _ = w.create_capsule(body, def, bbox3d.Capsule { center1: bbox3d.Vec3 { y: -half }, center2: bbox3d.Vec3 { y: half }, radius: r })?
+        }
+        4 | 5 => {
+            let points = round_points(size, if e.shape == 4 { 1.0 } else { 0.0 })
+            let .Some(hull) = bbox3d.Hull.from_points(points, 32) else { fail .InvalidInput }
+            let _ = w.create_hull(body, def, hull)?
+        }
+        // The floor of a plane is level with it.
+        6 => { let _ = w.create_hull(body, def, bbox3d.Hull.from_offset_box(0.5 * size.x, 0.25, 0.5 * size.z, bbox3d.Vec3 { y: -0.25 }))? }
+        // Pictures are a meter deep, so that those of a 2D game meet.
+        7 => { let _ = w.create_hull(body, def, bbox3d.Hull.from_box(0.5 * size.x, 0.5 * size.y, 0.5))? }
+        _ => { let _ = w.create_hull(body, def, bbox3d.Hull.from_box(0.5 * size.x, 0.5 * size.y, 0.5 * size.z))? }
+    }
+    body
+}
+
+/// Adds an entity to the running scene. Its name gets a number if it is taken.
+pub fn Sim.spawn(mut s: Sim, move e: Entity) -> u64 {
+    e.name = s.scene.free_name(e.name)
+    e.quat = quat_of(e.rot)
+    let has_script = !e.script.is_empty()
+    let id = s.scene.add(move e)
+    if s.playing {
+        s.make_body(s.scene.entities.len() - 1)
+        if has_script { s.fresh.push(id) }
+    }
+    id
+}
+
+/// The entity is gone at once for scripts, and leaves the list at the end of the tick.
+pub fn Sim.destroy(mut s: Sim, id: u64) {
+    let .Some(i) = s.scene.index_of(id) else { return }
+    s.scene.entities[i].dead = true
+    s.gone.push(id)
+    if s.scene.entities[i].body_id is .Some(b) {
+        if s.world is .Some(_) {
+            let .Some(w) = std.mem.take(mut s.world) else { return }
+            w.destroy_body(b) ?? ()
+            s.world = Option.Some(move w)
+        }
+        s.scene.entities[i].body_id = .None
+    }
+}
+
+/// Sets a property, and tells physics.
+pub fn Sim.set(mut s: Sim, id: u64, name: str, v: Val) fails { Error } {
+    let .Some(i) = s.scene.index_of(id) else { fail Error { message: "the entity is gone" } }
+    if name == "name" {
+        let wanted = want_text(name, v)?
+        if s.scene.find(wanted) is .Some(at) && at != i { fail Error { message: "another entity is called \"$wanted\"" } }
+        let old = s.scene.entities[i].name.clone()
+        s.scene.entities[i].set(name, v)?
+        // Children keep following.
+        for e in mut s.scene.entities { if !old.is_empty() && e.parent == old { e.parent = wanted.clone() } }
+        for t in mut s.scene.timeline.tracks { if !old.is_empty() && t.entity == old { t.entity = wanted.clone() } }
+        return
+    }
+    s.scene.entities[i].set(name, v)?
+    if name == "script" && s.playing { s.fresh.push(id) }
+    let .Some(b) = s.scene.entities[i].body_id else {
+        if s.playing && (name == "body" || name == "shape") { s.make_body(i) }
+        return
+    }
+    let .Some(w) = std.mem.take(mut s.world) else { return }
+    let e: view Entity = s.scene.entities[i]
+    let rebuild = false
+    let done = try {
+        match name {
+            "pos" | "x" | "y" | "z" | "rot" | "yaw" => {
+                w.set_transform(b, to_pos(e.pos), to_b3q(e.quat))?
+                w.set_awake(b, true)?
+            }
+            "vel" | "vx" | "vy" | "vz" => {
+                w.set_linear_velocity(b, to_b3(e.vel))?
+                w.set_awake(b, true)?
+            }
+            "gravity" => w.set_gravity_scale(b, e.gravity)?
+            "damping" => w.set_linear_damping(b, e.damping)?
+            "scale" | "shape" | "body" | "density" | "friction" | "bounce" | "lock" => {
+                w.destroy_body(b)?
+                rebuild = true
+            }
+            _ => {}
+        }
+    }
+    let ok = done.is_ok()
+    s.world = Option.Some(move w)
+    if rebuild {
+        s.scene.entities[i].body_id = .None
+        s.make_body(i)
+    }
+    if !ok { fail Error { message: "physics does not take this $name" } }
+}
+
+/// A push at the center, in kilogram meters per second.
+pub fn Sim.push(mut s: Sim, id: u64, impulse: math.Vec3) {
+    let .Some(i) = s.scene.index_of(id) else { return }
+    let .Some(b) = s.scene.entities[i].body_id else { return }
+    let .Some(w) = std.mem.take(mut s.world) else { return }
+    w.apply_linear_impulse_to_center(b, to_b3(impulse), true) ?? ()
+    if try { w.body_linear_velocity(b)? } is .Ok(v) { s.scene.entities[i].vel = from_b3(v) }
+    s.world = Option.Some(move w)
+}
+
+/// Turns the body, in radians per second.
+pub fn Sim.spin(mut s: Sim, id: u64, speed: math.Vec3) {
+    let .Some(i) = s.scene.index_of(id) else { return }
+    let .Some(b) = s.scene.entities[i].body_id else { return }
+    let .Some(w) = std.mem.take(mut s.world) else { return }
+    w.set_angular_velocity(b, to_b3(speed)) ?? ()
+    s.world = Option.Some(move w)
+}
+
+/// The nearest solid thing on the way, but for `skip`.
+pub fn Sim.raycast(s: Sim, from: math.Vec3, dir: math.Vec3, distance: f32, skip: u64) -> Option<Hit> {
+    let d = dir.normalize_or_zero().scale(distance)
+    let .Some(w) = s.world else { return .None }
+    let best: Option<Hit> = .None
+    let _ = try { w.cast_ray(to_pos(from), to_b3(d), NO_FILTER, { h =>
+        let id = w.shape_user_data(h.shape) ?? 0
+        let trigger = if s.scene.index_of(id) is .Some(k) { s.scene.entities[k].body == 4 } else { false }
+        if id == skip || trigger || h.fraction == 0.0 { -1.0 } else {
+            best = Option.Some(Hit { id, point: math.Vec3.new(h.point.x, h.point.y, h.point.z), normal: from_b3(h.normal), distance: h.fraction * distance })
+            h.fraction
+        }
+    })? }
+    best
+}
+
+/// Something of the scene under a point of the screen, whether or not it has a body.
+pub fn Sim.pick(s: Sim, x: f32, y: f32) -> Option<Hit> {
+    let (from, dir) = s.screen_ray(x, y)
+    let best: Option<Hit> = .None
+    for i in 0..s.scene.entities.len() {
+        let e: view Entity = s.scene.entities[i]
+        if e.dead || !e.visible { continue }
+        let m = if e.shape == 0 { math.Mat4.from_translation(e.pos).mul(math.Mat4.from_scale(math.Vec3.splat(0.6))) } else { s.scene.world_matrix(i) }
+        let .Some(inv) = m.try_inverse() else { continue }
+        // In the space of the shape it is a box about the origin, whose size depends on the shape.
+        let (o, d) = (inv.transform_point3(from), inv.transform_vector3(dir))
+        let half = math.Vec3.new(0.5, if e.shape == 3 { 1.0 } else if e.shape == 6 { 0.02 } else { 0.5 }, if e.shape == 7 { 0.02 } else { 0.5 })
+        if hit_box(o, d, half) is .Some(t) {
+            // What the camera is inside of is not what the person points at.
+            if t > 0.0 && (best is .None || best is .Some(b) && t < b.distance) {
+                best = Option.Some(Hit { id: e.id, point: from.add(dir.scale(t)), normal: math.Vec3.Y, distance: t })
+            }
+        }
+    }
+    best
+}
+
+priv fn hit_box(o: math.Vec3, d: math.Vec3, half: math.Vec3) -> Option<f32> {
+    let (near, far): (f32, f32) = (-1.0e9, 1.0e9)
+    for (p, v, h) in [(o.x, d.x, half.x), (o.y, d.y, half.y), (o.z, d.z, half.z)] {
+        if std.f32.abs(v) < 1.0e-9 {
+            if std.f32.abs(p) > h { return .None }
+            continue
+        }
+        let (a, b) = ((-h - p) / v, (h - p) / v)
+        near = std.f32.max(near, std.f32.min(a, b))
+        far = std.f32.min(far, std.f32.max(a, b))
+    }
+    if near > far || far < 0.0 { .None } else { .Some(near) }
+}
+
+/// Throws sparks from a point.
+pub fn Sim.burst(mut s: Sim, at: math.Vec3, count: u64, color: math.Vec3, speed: f32, size: f32, life: f32) {
+    for _ in 0..std.num.min(count, 500) {
+        if s.particles.len() >= 4000 { return }
+        let dir = math.Vec3.new(s.rand() * 2.0 - 1.0, s.rand() * 2.0 - 0.6, s.rand() * 2.0 - 1.0).normalize_or_zero()
+        let push = speed * (0.3 + 0.7 * s.rand())
+        s.particles.push(Particle { pos: at, vel: dir.scale(push), color, size, age: 0.0, life: std.f32.max(life * (0.5 + 0.5 * s.rand()), 0.05) })
+    }
+}
+
+/// Moves physics and effects by one tick, after the scripts had their turn.
+fn Sim.move_bodies(mut s: Sim) {
+    s.hits.clear()
+    if s.world is .Some(_) {
+        let .Some(w) = std.mem.take(mut s.world) else { return }
+        let done = try { s.step_world(mut w)? }
+        if !done.is_ok() { s.fault("physics stopped: a body has a position or speed that is not a number") }
+        s.world = Option.Some(move w)
+    }
+    let g = s.scene.settings.gravity.scale(0.5 * TICK)
+    for p in mut s.particles {
+        p.vel = p.vel.scale(0.98).add(g)
+        p.pos = p.pos.add(p.vel.scale(TICK))
+        p.age += TICK
+    }
+    s.particles.retain { p => p.age < p.life }
+    s.shake = if s.shake < 0.01 { 0.0 } else { s.shake * 0.9 }
+}
+
+priv fn Sim.step_world(mut s: Sim, mut w: bbox3d.World) fails { bbox3d.WorldError } {
+    for e in s.scene.entities {
+        if e.lock == 2 && e.body == 2 && e.body_id is .Some(b) {
+            let v = w.body_linear_velocity(b)?
+            if v.z != 0.0 { w.set_linear_velocity(b, bbox3d.Vec3 { x: v.x, y: v.y, z: 0.0 })? }
+        }
+    }
+    w.step(TICK, 4)?
+    for e in mut s.scene.entities {
+        let .Some(b) = e.body_id else { continue }
+        if e.body == 1 { continue }
+        let p = w.body_position(b)?
+        let z = if e.lock == 2 { e.pos.z } else { p.z }
+        e.pos = math.Vec3.new(p.x, p.y, z)
+        if e.lock == 0 {
+            let q = w.body_rotation(b)?
+            e.quat = math.Quat.from_xyzw(q.v.x, q.v.y, q.v.z, q.s)
+            e.rot = euler_of(e.quat)
+        }
+        e.vel = from_b3(w.body_linear_velocity(b)?)
+    }
+    for x in w.contact_begin_events() { s.hits.push((w.shape_user_data(x.shape_a) ?? 0, w.shape_user_data(x.shape_b) ?? 0)) }
+    for x in w.sensor_begin_events() { s.hits.push((w.shape_user_data(x.sensor) ?? 0, w.shape_user_data(x.visitor) ?? 0)) }
+}
+
+/// Drops the entities that were destroyed.
+pub fn Sim.sweep(mut s: Sim) { if !s.gone.is_empty() { s.scene.entities.retain { e => !e.dead } } }
+
+/// How many bodies physics moves.
+pub fn Sim.body_count(s: Sim) -> u64 {
+    let n: u64 = 0
+    for e in s.scene.entities { if e.body_id is .Some(_) { n += 1 } }
+    n
+}
+
+/// The mouse went this far while it is held in place.
+pub fn Input.push(mut i: Input, dx: f32, dy: f32) { i.moved = Point { x: i.moved.x + dx, y: i.moved.y + dy } }

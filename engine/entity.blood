@@ -1,0 +1,182 @@
+/// Entities: one flat record each. What is unset keeps its default and is left out of files.
+namespace engine
+
+pub struct Entity {
+    /// Of the running scene. Never reused, and not saved.
+    pub id: u64 = 0
+    pub name: str = ""
+    pub tags: str = ""
+    pub parent: str = ""
+    pub visible: bool = true
+    pub pos: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Degrees as written: pitch, yaw, roll.
+    pub rot: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub scale: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub shape: u8 = 0
+    pub mesh: str = ""
+    pub color: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub alpha: f32 = 1.0
+    pub metal: f32 = 0.0
+    pub rough: f32 = 0.6
+    pub glow: f32 = 0.0
+    pub unlit: bool = false
+    pub texture: str = ""
+    pub tile: f32 = 1.0
+    pub body: u8 = 0
+    pub density: f32 = 1.0
+    pub friction: f32 = 0.6
+    pub bounce: f32 = 0.0
+    pub damping: f32 = 0.0
+    pub gravity: f32 = 1.0
+    pub lock: u8 = 0
+    pub light: f32 = 0.0
+    pub range: f32 = 10.0
+    pub camera: u8 = 0
+    pub fov: f32 = 60.0
+    pub script: str = ""
+    /// Values of the entity's own, which its script finds on `self`.
+    pub vars: Vec<(str, Val)> = []
+    /// The rotation that is drawn: `rot`, until physics turns the entity.
+    pub quat: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub vel: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub body_id: Option<bbox3d.BodyId> = .None
+    pub dead: bool = false
+}
+
+pub const DEG: f32 = 0.017453292
+
+pub fn quat_of(rot: math.Vec3) -> math.Quat { math.Quat.from_euler(.Yxz, rot.y * DEG, rot.x * DEG, rot.z * DEG) }
+
+/// The inverse of [[quat_of]], in degrees.
+pub fn euler_of(q: math.Quat) -> math.Vec3 {
+    let sp = std.f32.clamp(2.0 * (q.w * q.x - q.y * q.z), -1.0, 1.0)
+    if std.f32.abs(sp) > 0.9999 {
+        // Straight up or down: yaw and roll turn about the same axis, so all of it is yaw.
+        return math.Vec3.new(std.f32.asin(sp) / DEG, std.f32.atan2(-2.0 * (q.x * q.z - q.w * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)) / DEG, 0.0)
+    }
+    math.Vec3.new(
+        std.f32.asin(sp) / DEG,
+        std.f32.atan2(2.0 * (q.x * q.z + q.w * q.y), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)) / DEG,
+        std.f32.atan2(2.0 * (q.x * q.y + q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z)) / DEG,
+    )
+}
+
+priv fn vec_val(v: math.Vec3) -> Val { .Vec3(v.x, v.y, v.z) }
+priv fn num_val(x: f32) -> Val { .Num(x.to_f64()) }
+
+/// A property by name, or one of the shorthands that scripts use: `x y z`, `vel`, `vx vy vz`, `yaw`.
+pub fn Entity.get(e: Entity, name: str) -> Option<Val> {
+    .Some(match name {
+        "name" => .Text(e.name.clone())
+        "tags" => .Text(e.tags.clone())
+        "parent" => .Text(e.parent.clone())
+        "visible" => .Bool(e.visible)
+        "pos" => vec_val(e.pos)
+        "rot" => vec_val(e.rot)
+        "scale" => vec_val(e.scale)
+        "shape" => .Text(SHAPES[e.shape].clone())
+        "mesh" => .Text(e.mesh.clone())
+        "color" => .Text(color_text(e.color))
+        "alpha" => num_val(e.alpha)
+        "metal" => num_val(e.metal)
+        "rough" => num_val(e.rough)
+        "glow" => num_val(e.glow)
+        "unlit" => .Bool(e.unlit)
+        "texture" => .Text(e.texture.clone())
+        "tile" => num_val(e.tile)
+        "body" => .Text(BODIES[e.body].clone())
+        "density" => num_val(e.density)
+        "friction" => num_val(e.friction)
+        "bounce" => num_val(e.bounce)
+        "damping" => num_val(e.damping)
+        "gravity" => num_val(e.gravity)
+        "lock" => .Text(LOCKS[e.lock].clone())
+        "light" => num_val(e.light)
+        "range" => num_val(e.range)
+        "camera" => .Text(CAMERAS[e.camera].clone())
+        "fov" => num_val(e.fov)
+        "script" => .Text(e.script.clone())
+        "x" => num_val(e.pos.x)
+        "y" => num_val(e.pos.y)
+        "z" => num_val(e.pos.z)
+        "vel" => vec_val(e.vel)
+        "vx" => num_val(e.vel.x)
+        "vy" => num_val(e.vel.y)
+        "vz" => num_val(e.vel.z)
+        "yaw" => num_val(e.rot.y)
+        _ => return .None
+    })
+}
+
+/// Sets a property. Physics is told by [[Sim.set]], which scripts and tools go through.
+pub fn Entity.set(mut e: Entity, name: str, v: Val) fails { Error } {
+    match name {
+        "name" => {
+            let s = want_text(name, v)?
+            if s.is_empty() { fail Error { message: "name must not be empty" } }
+            e.name = s
+        }
+        "tags" => e.tags = want_text(name, v)?
+        "parent" => e.parent = want_text(name, v)?
+        "visible" => e.visible = want_bool(name, v)?
+        "pos" => e.pos = want_vec3(name, v)?
+        "rot" => {
+            e.rot = want_vec3(name, v)?
+            e.quat = quat_of(e.rot)
+        }
+        "scale" => e.scale = want_vec3(name, v)?
+        "shape" => e.shape = want_choice(name, SHAPES, v)?
+        "mesh" => e.mesh = want_text(name, v)?
+        "color" => e.color = want_color(name, v)?
+        "alpha" => e.alpha = std.f32.clamp(want_num(name, v)?, 0.0, 1.0)
+        "metal" => e.metal = std.f32.clamp(want_num(name, v)?, 0.0, 1.0)
+        "rough" => e.rough = std.f32.clamp(want_num(name, v)?, 0.0, 1.0)
+        "glow" => e.glow = std.f32.max(want_num(name, v)?, 0.0)
+        "unlit" => e.unlit = want_bool(name, v)?
+        "texture" => e.texture = want_text(name, v)?
+        "tile" => e.tile = want_num(name, v)?
+        "body" => e.body = want_choice(name, BODIES, v)?
+        "density" => e.density = std.f32.max(want_num(name, v)?, 0.001)
+        "friction" => e.friction = std.f32.max(want_num(name, v)?, 0.0)
+        "bounce" => e.bounce = std.f32.max(want_num(name, v)?, 0.0)
+        "damping" => e.damping = std.f32.max(want_num(name, v)?, 0.0)
+        "gravity" => e.gravity = want_num(name, v)?
+        "lock" => e.lock = want_choice(name, LOCKS, v)?
+        "light" => e.light = std.f32.max(want_num(name, v)?, 0.0)
+        "range" => e.range = std.f32.max(want_num(name, v)?, 0.01)
+        "camera" => e.camera = want_choice(name, CAMERAS, v)?
+        "fov" => e.fov = std.f32.max(want_num(name, v)?, 0.1)
+        "script" => e.script = want_text(name, v)?
+        "x" => e.pos.x = want_num(name, v)?
+        "y" => e.pos.y = want_num(name, v)?
+        "z" => e.pos.z = want_num(name, v)?
+        "vel" => e.vel = want_vec3(name, v)?
+        "vx" => e.vel.x = want_num(name, v)?
+        "vy" => e.vel.y = want_num(name, v)?
+        "vz" => e.vel.z = want_num(name, v)?
+        "yaw" => {
+            e.rot.y = want_num(name, v)?
+            e.quat = quat_of(e.rot)
+        }
+        _ => fail Error { message: "there is no property \"$name\". Entities have: ${prop_names(entity_props())}. Put values of your own in vars" }
+    }
+}
+
+/// Sets one of the entity's own values.
+pub fn Entity.set_var(mut e: Entity, name: str, move v: Val) {
+    for i in 0..e.vars.len() {
+        if e.vars[i].0 == name {
+            e.vars[i].1 = move v
+            return
+        }
+    }
+    e.vars.push((name.clone(), move v))
+}
+
+pub fn Entity.has_tag(e: Entity, tag: str) -> bool {
+    for t in e.tags.split(" ") { if t == tag { return true } }
+    false
+}
+
+/// Scale, then rotation, then position. Parents are applied by [[Scene.world_matrix]].
+pub fn Entity.matrix(e: Entity) -> math.Mat4 { math.Mat4.from_scale_rotation_translation(e.scale, e.quat, e.pos) }

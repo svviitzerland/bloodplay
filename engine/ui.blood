@@ -1,0 +1,98 @@
+/// Flat drawing over the scene: boxes, lines and text. The screen is always 720 units high, whatever the window.
+namespace engine
+
+pub const UI_HEIGHT: f32 = 720.0
+/// Numbers of each piece: `a`, `b`, `color`, `params`, `clip`.
+pub const UI_FLOATS: u64 = 20
+
+/// Pieces for the renderer, in the order they are drawn.
+pub struct Ui {
+    pub data: Vec<f32> = []
+    /// Left, top, right and bottom of what is drawn on.
+    priv clip: [f32; 4] = NO_CLIP
+}
+priv const NO_CLIP: [f32; 4] = [-1.0e6, -1.0e6, 1.0e6, 1.0e6]
+
+/// Only what is inside of this box shows, until [[Ui.unclip]].
+pub fn Ui.clip(mut ui: Ui, x: f32, y: f32, w: f32, h: f32) { ui.clip = [x, y, x + w, y + h] }
+pub fn Ui.unclip(mut ui: Ui) { ui.clip = NO_CLIP }
+
+@derive(Copy, Eq) pub enum Align { Left, Center, Right }
+
+/// `kind` is 0 for a box, 1 for a character and 2 for a line. `more` softens the edge of a box or, if negative, leaves only
+/// a frame that wide; it makes characters bolder.
+priv fn Ui.piece(mut ui: Ui, a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), c: math.Vec3, alpha: f32, kind: f32, size: f32, more: f32 = 0.0) {
+    for x in [a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, c.x, c.y, c.z, alpha, kind, size, more, 0.0] { ui.data.push(x) }
+    for x in ui.clip { ui.data.push(x) }
+}
+
+pub fn Ui.rect(mut ui: Ui, x: f32, y: f32, w: f32, h: f32, c: math.Vec3, alpha: f32 = 1.0, radius: f32 = 0.0, more: f32 = 0.0) {
+    ui.piece((x, y, w, h), (0.0, 0.0, 0.0, 0.0), c, alpha, 0.0, std.f32.clamp(radius, 0.0, std.f32.max(std.f32.min(w, h) * 0.5, 0.0)), more)
+}
+
+pub fn Ui.line(mut ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: math.Vec3, alpha: f32 = 1.0) {
+    ui.piece((x0, y0, x1, y1), (0.0, 0.0, 0.0, 0.0), c, alpha, 2.0, width)
+}
+
+/// Characters outside of ASCII are drawn as `?`.
+priv fn glyph_of(b: u8) -> Glyph { if b >= 32 && b < 127 { GLYPHS[b - 32] } else { GLYPHS['?' - 32] } }
+priv fn is_inside_char(b: u8) -> bool { b & 0xC0 == 0x80 }
+
+/// The width of the widest line.
+pub fn text_width(s: str, size: f32) -> f32 {
+    let (widest, w): (f32, f32) = (0.0, 0.0)
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '\n' {
+            widest = std.f32.max(widest, w)
+            w = 0.0
+        } else if !is_inside_char(b) { w += glyph_of(b).advance * size }
+    }
+    std.f32.max(widest, w)
+}
+
+/// `y` is the top of the first line. Lines are 1.3 times `size` apart.
+pub fn Ui.text(mut ui: Ui, x: f32, y: f32, s: str, size: f32, c: math.Vec3, alpha: f32 = 1.0, align: Align = .Left, bold: f32 = 0.0) {
+    let base = y + size
+    for line in s.split("\n") {
+        let pen = match align { .Left => x, .Center => x - text_width(line, size) * 0.5, .Right => x - text_width(line, size) }
+        let bytes: [u8] = line
+        for b in bytes {
+            if is_inside_char(b) { continue }
+            let g = glyph_of(b)
+            if g.w > 0 {
+                ui.piece(
+                    (pen + g.x * size, base + g.y * size, g.w.to_f32() / FONT_EM * size, g.h.to_f32() / FONT_EM * size),
+                    (g.u.to_f32() / FONT_WIDTH.to_f32(), g.v.to_f32() / FONT_HEIGHT.to_f32(), g.w.to_f32() / FONT_WIDTH.to_f32(), g.h.to_f32() / FONT_HEIGHT.to_f32()),
+                    c, alpha, 1.0, size, bold,
+                )
+            }
+            pen += g.advance * size
+        }
+        base += size * 1.3
+    }
+}
+
+/// An icon by its name. False if there is none.
+pub fn Ui.icon(mut ui: Ui, name: str, x: f32, y: f32, size: f32, c: math.Vec3, alpha: f32 = 1.0) -> bool {
+    for i in 0..ICONS.len() {
+        if ICONS[i] != name { continue }
+        let g = GLYPHS[95 + i]
+        ui.piece(
+            (x + g.x * size, y + g.y * size, g.w.to_f32() / FONT_EM * size, g.h.to_f32() / FONT_EM * size),
+            (g.u.to_f32() / FONT_WIDTH.to_f32(), g.v.to_f32() / FONT_HEIGHT.to_f32(), g.w.to_f32() / FONT_WIDTH.to_f32(), g.h.to_f32() / FONT_HEIGHT.to_f32()),
+            c, alpha, 1.0, size,
+        )
+        return true
+    }
+    false
+}
+
+/// The distances of the atlas, a byte each.
+pub fn font_pixels() -> Vec<u8> {
+    let size = FONT_WIDTH.to_u64() * FONT_HEIGHT.to_u64()
+    // The atlas is part of the program, so it can always be read.
+    let packed: Option<Vec<u8>> = try { std.enc.base64_decode_vec(FONT_ATLAS, .Standard)? }
+    let pixels: Option<Vec<u8>> = try { std.compress.gzip.decompress(packed ?? [], size)? }
+    pixels ?? []
+}

@@ -1,0 +1,20 @@
+/// `bloodplay`: the program. It makes, edits, plays and checks games, and serves them to AI over MCP.
+Package {
+    name: "bloodplay"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodplay.main"
+    caps: [.Stdio, .Env, .Fs, .Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "engine", caps: [.Scheduler] }
+        Dep { name: "render", allow_ffi: true, caps: [.Fs, .Env, .Scheduler] }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_types", caps: [.Env] }
+        Dep { name: "bgpu_window", allow_ffi: true, caps: [.Env] }
+    ]
+    ffi: Ffi {}
+}

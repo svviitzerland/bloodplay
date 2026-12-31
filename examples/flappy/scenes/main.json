@@ -1,0 +1,9 @@
+{
+  "settings": {"sky_top": "#7db7ff", "sky_bottom": "#ffe3d6", "sun_power": 0, "bloom": 0},
+  "entities": [
+    {"name": "camera", "camera": "ortho", "fov": 12, "pos": [0, 0, 20]},
+    {"name": "bird", "tags": "bird", "shape": "sprite", "pos": [-4, 0, 0], "scale": [0.8, 0.8, 1], "color": "#f0304a", "unlit": true, "body": "dynamic", "lock": "2d", "gravity": 1.2, "script": "scripts/bird.lua"},
+    {"name": "game", "script": "scripts/pipes.lua", "vars": {"gap": 3.4, "speed": 4.5}},
+    {"name": "ground", "tags": "wall", "shape": "sprite", "pos": [0, -6.2, 1], "scale": [40, 1.4, 1], "color": "#3b2a3f", "unlit": true, "body": "static"}
+  ]
+}

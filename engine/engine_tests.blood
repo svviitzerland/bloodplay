@@ -1,0 +1,169 @@
+namespace engine
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+/// A scene that plays, with scripts at the given paths.
+priv fn stage(json: str, scripts: [(str, str)]) -> (Sim, Scripts) fails { Error } {
+    let sim = Sim {}
+    let lua_ = Scripts.new(mut sim)?
+    for (path, source) in scripts { if lua_.load(path, source) is .Some(why) { fail Error { message: why } } }
+    sim.open(Scene.from_json(json)?)
+    sim.play()
+    (move sim, move lua_)
+}
+priv fn run_for(mut sim: Sim, mut scripts: Scripts, ticks: u64) {
+    for _ in 0..ticks {
+        sim.tick(mut scripts)
+        sim.end_tick()
+    }
+}
+priv fn at(sim: Sim, name: str) -> math.Vec3 { if sim.scene.find(name) is .Some(i) { sim.scene.entities[i].pos } else { math.Vec3.splat(-999.0) } }
+
+test "a scene comes back as it was, with only what differs from the defaults" {
+    let text = r##"{"settings":{"gravity":[0,-20,0]},"entities":[
+{"name":"Box","shape":"box","pos":[0.3,1,-2.5],"color":"#ff8800","body":"dynamic","vars":{"speed":4.5,"kind":"a"}}
+]}"##
+    let once = Scene.from_json(text)?.to_json()
+    let twice = Scene.from_json(once)?.to_json()
+    assert(once == twice)
+    assert(once.contains("0.3"))
+    assert(!once.contains("0.30000"))
+    assert(!once.contains("friction"))
+    assert(once.contains("\"speed\""))
+}
+
+test "a wrong scene says what is wrong" {
+    let e = try { Scene.from_json(r##"{"entities":[{"name":"A","shpae":"box"}]}"##)? }
+    let .Err(Error { message }) = e else { fail Error { message: "it was taken" } }
+    assert(message.contains("shpae"))
+}
+
+test "angles survive being a quaternion" {
+    for r in [math.Vec3.new(10.0, 20.0, 30.0), math.Vec3.new(-60.0, 170.0, 5.0), math.Vec3.new(0.0, -90.0, 0.0)] {
+        let back = euler_of(quat_of(r))
+        assert(near(back.x, r.x) && near(back.y, r.y) && near(back.z, r.z))
+    }
+}
+
+priv fn corner(m: Mesh, i: u64) -> math.Vec3 {
+    let k = m.indices[i].to_u64() * 8
+    math.Vec3.new(m.vertices[k], m.vertices[k + 1], m.vertices[k + 2])
+}
+
+test "faces of the built-in shapes point outwards" {
+    for shape in [1u64, 2, 3, 4, 5] {
+        let m = builtin_mesh(shape)
+        let i: u64 = 0
+        while i + 2 < m.indices.len() {
+            let (a, b, c) = (corner(m, i), corner(m, i + 1), corner(m, i + 2))
+            let n = b.sub(a).cross(c.sub(a))
+            let out = a.add(b).add(c)
+            assert(n.length() <= 0.0001 || n.dot(out) > 0.0)
+            i += 3
+        }
+    }
+}
+
+test "things fall and rest on the floor" {
+    let (sim, scripts) = stage(r##"{"entities":[
+{"name":"Floor","shape":"box","scale":[10,1,10],"body":"static"},
+{"name":"Ball","shape":"sphere","pos":[0,4,0],"body":"dynamic"}]}"##, [])?
+    run_for(mut sim, mut scripts, 240)
+    assert(sim.errors.is_empty())
+    assert(near(at(sim, "Ball").y, 1.0))
+}
+
+test "scripts move, spawn, keep values, and hear of hits" {
+    let script = r##"
+function start(self) self.count = 0; self.speed = self.speed or 1 end
+function update(self, dt)
+  self.x = self.x + self.speed * dt
+  if pressed("space") then spawn({ name = "Shot", shape = "sphere", pos = self.pos + vec(0, 5, 0), color = "red" and "#ff0000" }) end
+end
+function hit(self, other) self.count = self.count + 1; if other:has("coin") then log_it = other.name; destroy(other) end end
+function draw(self) text("n " .. self.count, 10, 10) end
+"##
+    let (sim, scripts) = stage(r##"{"entities":[
+{"name":"Hero","shape":"box","body":"kinematic","script":"hero.lua","vars":{"speed":3}},
+{"name":"Coin","tags":"coin","shape":"sphere","pos":[2,0,0],"body":"dynamic","gravity":0}]}"##, [("hero.lua", script)])?
+    run_for(mut sim, mut scripts, 30)
+    assert(near(at(sim, "Hero").x, 1.5) || near(at(sim, "Hero").x, 1.45))
+    sim.input.key("space", true)
+    run_for(mut sim, mut scripts, 30)
+    for e in sim.errors { fail Error { message: e.clone() } }
+    assert(sim.scene.find("Shot") is .Some(_))
+    assert(sim.scene.find("Shot2") is .None && sim.scene.find("Shot 2") is .None)
+    assert(sim.scene.find("Coin") is .None)
+    assert(sim.ui.data.len() > 0)
+}
+
+test "a broken script is told once, with its line, and the rest goes on" {
+    let (sim, scripts) = stage(r##"{"entities":[
+{"name":"A","script":"bad.lua"},{"name":"B","script":"good.lua"}]}"##, [
+        ("bad.lua", "\nfunction update(self)\n  local x = nil + 1\nend"),
+        ("good.lua", "function update(self) self.y = self.y + 1 end"),
+    ])?
+    run_for(mut sim, mut scripts, 10)
+    assert(sim.errors.len() == 1)
+    assert(sim.errors[0].contains("bad.lua"))
+    assert(near(at(sim, "B").y, 10.0))
+}
+
+test "an endless loop stops scripts, not the engine" {
+    let (sim, scripts) = stage(r##"{"entities":[{"name":"A","script":"a.lua"}]}"##, [("a.lua", "function update() while true do end end")])?
+    run_for(mut sim, mut scripts, 3)
+    assert(scripts.stopped && sim.errors.len() == 1)
+    assert(sim.errors[0].contains("a.lua"))
+}
+
+test "a syntax error names the file" {
+    let sim = Sim {}
+    let scripts = Scripts.new(mut sim)?
+    let .Some(why) = scripts.load("x.lua", "function update(") else { fail Error { message: "it was taken" } }
+    assert(why.contains("x.lua"))
+}
+
+test "a point of the screen and back" {
+    let sim = Sim {}
+    sim.open(Scene.from_json(r##"{"entities":[{"name":"Cam","camera":"persp","pos":[0,2,10]},{"name":"Box","shape":"box","pos":[0,2,0]}]}"##)?)
+    let .Some(p) = sim.project(math.Vec3.new(0.0, 2.0, 0.0)) else { fail Error { message: "it is in front" } }
+    assert(near(p.x, 640.0) && near(p.y, 360.0))
+    let .Some(h) = sim.pick(p.x, p.y) else { fail Error { message: "it is there" } }
+    assert(near(h.distance, 9.45))
+    assert(sim.frame().batches.len() == 1)
+}
+
+test "undo and redo" {
+    let sim = Sim {}
+    sim.open(Scene.from_json(r##"{"entities":[{"name":"A","shape":"box"}]}"##)?)
+    sim.mark()
+    sim.set(1, "x", .Num(5.0))?
+    sim.step_back(false)
+    assert(near(at(sim, "A").x, 0.0))
+    sim.step_back(true)
+    assert(near(at(sim, "A").x, 5.0))
+}
+
+test "reads an OBJ file" {
+    let .Ok(m) = try { parse_obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")? } else { fail Error { message: "it was refused" } }
+    assert(m.indices.len() == 6)
+}
+
+test "a timeline moves things, cuts, speaks and calls, and saves as it was" {
+    let text = r##"{"entities":[{"name":"a","camera":"persp"},{"name":"b","camera":"persp","pos":[5,0,0]},{"name":"box","shape":"box","script":"b.lua"}],
+"timeline":{"length":2,"tracks":[
+{"entity":"box","prop":"pos","keys":[[0,[0,0,0]],[1,[4,0,0],"linear"],[2,[4,2,0]]]},{"entity":"box","prop":"color","keys":[[0,"#000000","linear"],[2,"#ffffff"]]},
+{"prop":"cut","keys":[[0,"a"],[1,"b"]]},{"prop":"caption","keys":[[0.5,"hello"],[1.5,""]]},{"prop":"call","keys":[[0.2,"boom"]]}]}}"##
+    let once = Scene.from_json(text)?.to_json()
+    assert Scene.from_json(once)?.to_json() == once
+    let (sim, scripts) = stage(text, [("b.lua", "function boom() log(\"boom\"); find(\"box\").tags = \"called\" end")])?
+    run_for(mut sim, mut scripts, 30)
+    assert near(at(sim, "box").x, 2.0) && sim.cut == "a" && sim.caption == "hello"
+    let .Some(i) = sim.scene.find("box") else { fail Error { message: "it is gone" } }
+    assert sim.scene.entities[i].tags == "called"
+    run_for(mut sim, mut scripts, 60)
+    assert near(at(sim, "box").y, 1.0) && sim.cut == "b" && near(sim.view().eye.x, 5.0)
+    run_for(mut sim, mut scripts, 60)
+    assert !sim.rolling && near(at(sim, "box").y, 2.0)
+    assert sim.scene.to_json().contains("\"length\": 2")
+}

@@ -1,0 +1,72 @@
+/// New games, and the reference that people and AI read.
+namespace bloodplay
+
+/// Writes a small game that runs. A folder that has something in it is left alone.
+fn make_game(root: str) needs { Files } fails { Problem } {
+    let there: Option<Vec<std.sys.DirEntry>> = try { std.sys.Fs.list(root)? }
+    if there is .Some(found) && !found.is_empty() { fail Problem { message: "$root is not empty" } }
+    for (path, text) in TEMPLATE { write_file("$root/$path", text)? }
+    write_file("$root/$EDITOR_FILE", EDITOR)?
+    // Claude Code reads CLAUDE.md, most others AGENTS.md.
+    write_file("$root/CLAUDE.md", "@AGENTS.md\n")?
+    write_file("$root/.mcp.json", "{\n  \"mcpServers\": {\n    \"bloodplay\": { \"command\": \"bloodplay\", \"args\": [\"mcp\", \".\"] }\n  }\n}\n")?
+    print("$root is ready.\n\n  bloodplay play $root    play it\n  bloodplay edit $root    change it\n\nOr open the folder with your AI: AGENTS.md tells it how.")
+}
+
+priv fn table_of(props: [engine.Prop]) -> str {
+    let out = ""
+    for p in props {
+        let kind = match p.kind { .Num => "number", .Bool => "true/false", .Text => "text", .Vec3 => "[x, y, z]", .Color => "\"#rrggbb\"", .Choice => joined(p.choices, " | ") }
+        out.push("- `${p.name}` ($kind): ${p.doc}\n")
+    }
+    out
+}
+
+/// All that a scene and a script can use. The properties come from the table that the engine itself uses.
+pub fn reference() -> str {
+    "# Bloodplay reference
+
+A scene is `{\"settings\": {..}, \"entities\": [{..}, ..]}`. Leave out what stays at its default.
+
+## Entity properties
+
+${table_of(engine.entity_props())}- `vars` (object): values of your own, on `self` in the script
+
+## Scene settings
+
+${table_of(engine.setting_props())}
+$SCRIPTING
+Icons: ${joined(engine.ICONS, " ")}
+"
+}
+
+priv const SCRIPTING: str = r###"## Lua
+
+A script defines any of `start(self)`, `update(self, dt)`, `hit(self, other)`, `draw(self)`. Other functions and `local`s at the top belong to that script; globals are shared by all scripts.
+
+`self` and other entities have every property above, plus `x y z`, `vel` (`vx vy vz`) and `yaw`. Any other name you set on them is yours to keep.
+
+- entity: `e:destroy()`, `e:alive()`, `e:has("tag")`, `e:push(x, y, z)` (impulse), `e:spin(x, y, z)`, `e:grounded()`, `e:forward()`, `e:right()`, `e:dist(o)`, `e:look_at(o)`, `e:move_to(o, speed)` (true on arrival)
+- world: `find("name")`, `all("tag")`, `spawn{ shape = "sphere", pos = {0, 1, 0}, body = "dynamic", script = ".." }`, `destroy(e)`, `raycast(from, dir, distance, skip)` -> `{entity, pos, normal, distance}` or nil, `setting("gravity", {0, -5, 0})`
+- effects: `burst(pos, {count=20, color="#fff000", speed=6, size=0.15, life=0.8})`, `sound("jump")` (also hit coin shoot explode click win lose, or the path of a .wav), `shake(0.5)`
+- input: `key("a")` held, `pressed("space")`, `released(..)`, `axis("a", "d")` -> -1 0 1, `mouse()` -> `{x, y, dx, dy, wheel}`, `lock_mouse(true)`. Names: a-z 0-9 space enter escape tab backspace left right up down shift ctrl alt mouse1 mouse2 mouse3
+- screen (720 high, `screen()` gives the width): `text(s, x, y, size, color, "left"|"center"|"right", alpha)`, `rect(x, y, w, h, color, alpha, radius)`, `line(x0, y0, x1, y1, color, width)`, `button(label, x, y, w, h)` -> true if clicked, `icon(name, x, y, size, color)`, `outline(x, y, w, h, color, alpha, radius, width)`, `shadow(x, y, w, h, radius, soft, alpha)`, `clip(x, y, w, h)` until `clip()`, `project(pos)` -> x, y
+- time: `time()`, `after(seconds, fn)`, `every(seconds, fn)`
+- game: `load_scene("scenes/two.json")`, `restart()`, `quit()`
+- math: `vec(x, y, z)` with `+ - * /`, `:len() :norm() :dot(b) :cross(b)`; `clamp lerp sign`, `rand()`, `rand(a, b)`, `rand(list)`, and Lua's own `math string table`
+
+`body = "kinematic"` moves by `pos` or `vel` and pushes others. `dynamic` bodies are best moved by `vel` or `push`.
+
+## Timeline
+
+A scene can have `"timeline": {"length": 6, "tracks": [..]}`. It starts with the scene, or by `cutscene()` if it has `"auto": false`. `"loop": true` repeats it.
+
+- `{"entity": "door", "prop": "pos", "keys": [[0, [0, 0, 0]], [2, [0, 3, 0]]]}` moves any property but name, parent and script. A third value of a key says how it goes on: `smooth` (if left out), `linear` or `hold`.
+- `{"prop": "cut", "keys": [[0, "wide"], [3, "close"]]}` looks through cameras. Other tracks without an entity: `caption` (text, `""` ends it), `fade` (0 to 1, dark), `sound`, `call` (a global Lua function).
+
+`bloodplay film DIR out.mp4` renders it.
+
+## editor.lua
+
+`draw(dt)` runs each tick over the editor, with all of the above and `ed`: `ed.state()`, `ed.entities()`, `ed.props()`, `ed.settings()`, `ed.files()`, `ed.get(id, prop)`, `ed.set(id, prop, value)`, `ed.setting(name, value)`, `ed.select(id)`, `ed.pick(x, y)`, `ed.mark()` (before a change, for undo), `ed.undo()`, `ed.redo()`, `ed.typed()`, `ed.timeline()`, `ed.seek(t)`, `ed.length(t)`, `ed.key(entity, prop, at, value)`, `ed.unkey(..)`, `ed.move_key(entity, prop, at, to)`, `ed.camera(x, y, z, pitch, yaw)`, `ed.run(command, arg)` with add (JSON of an entity), copy, delete, play, stop, pause, save, open (path of a scene), film, reveal, new (script or scene), clear.
+"###

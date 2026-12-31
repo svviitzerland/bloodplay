@@ -1,0 +1,225 @@
+/// A game on disk: scenes in JSON, scripts in Lua, pictures and models. The files are what counts, whoever writes them.
+namespace bloodplay
+
+pub const MAIN_SCENE: str = "scenes/main.json"
+pub const EDITOR_FILE: str = "editor.lua"
+
+pub struct Problem { pub message: str }
+
+pub struct Project {
+    pub root: str
+    pub sim: engine.Sim
+    pub scripts: engine.Scripts
+    /// Scripts and scenes that do not compile, by path. They keep their last good version.
+    pub broken: Map<str, str> = Map.new()
+    /// When each file was last written.
+    priv stamps: Map<str, i64> = Map.new()
+    /// Pictures and models that changed, for the renderer.
+    pub changed: Vec<str> = []
+    /// The scene as it is on disk.
+    pub saved: str = ""
+    /// The scene from before it played, to come back to.
+    pub before: Option<str> = .None
+}
+
+/// A path inside of the project, or `.None` for one that leads out of it.
+pub fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") { if part.is_empty() || part.starts_with(".") { return false } }
+    true
+}
+
+fn joined(parts: [str], between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() { out.push(if i == 0 { parts[i].clone() } else { "$between${parts[i]}" }) }
+    out
+}
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try { std.sys.Fs.read_text(path)? }
+    out
+}
+
+/// Writes a file and the folders it is in.
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    try {
+        let parts: Vec<str> = [p.clone() for p in path.split("/")]
+        let folder = joined(parts[..parts.len() - 1], "/")
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { .. } => fail Problem { message: "$path could not be written" } }
+}
+
+/// Every file of a game by its path, but for hidden ones.
+pub fn files_of(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while !folders.is_empty() {
+        let folder = folders.pop() ?? ""
+        let found: Option<Vec<std.sys.DirEntry>> = try { std.sys.Fs.list("$root/$folder")? }
+        for e in found ?? [] {
+            if e.name.starts_with(".") || out.len() > 5000 { continue }
+            let path = "$folder${e.name}"
+            if e.kind is .Dir { folders.push("$path/") } else { out.push(path) }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Project.open(root: str, scene: str = MAIN_SCENE) -> Project needs { std.sys.Fs } fails { Problem } {
+    let sim = engine.Sim.new()
+    let scripts = engine.Scripts.new(mut sim) catch { engine.Error { message } => fail Problem { message } }
+    let p = Project { root: root.clone(), sim: move sim, scripts: move scripts }
+    if read_text("$root/$scene") is .None { fail Problem { message: "there is no $root/$scene. `bloodplay new $root` makes a game" } }
+    p.look()
+    p.open_scene(scene)?
+    p
+}
+
+/// Shows a scene of the project. What was playing ends.
+pub fn Project.open_scene(mut p: Project, path: str) needs { std.sys.Fs } fails { Problem } {
+    if !safe_path(path) { fail Problem { message: "$path is not a path inside of the game" } }
+    let .Some(text) = read_text("${p.root}/$path") else { fail Problem { message: "there is no scene $path" } }
+    let scene = engine.Scene.from_json(text) catch { engine.Error { message } => fail Problem { message: "$path: $message" } }
+    let _ = p.broken.remove(path) ?? ""
+    p.scripts.reset(mut p.sim)
+    p.sim.open(move scene)
+    p.sim.scene_path = path.clone()
+    p.saved = p.sim.scene.to_json()
+    p.before = .None
+}
+
+/// Takes in what changed on disk since the last time. True if something did.
+pub fn Project.look(mut p: Project) -> bool needs { std.sys.Fs } {
+    let any = false
+    let paths = files_of(p.root)
+    p.sim.files = paths.clone()
+    for path in paths {
+        let stat: Option<std.sys.Stat> = try { std.sys.Fs.stat("${p.root}/$path")? }
+        let .Some(s) = stat else { continue }
+        let stamp = s.modified.ns
+        if p.stamps.get_view(path) is .Some(old) && old == stamp { continue }
+        let is_new = !p.stamps.contains(path)
+        p.stamps.insert(path.clone(), stamp)
+        any = true
+        if path.ends_with(".lua") {
+            if path == EDITOR_FILE { continue }
+            let .Some(source) = read_text("${p.root}/$path") else { continue }
+            match p.scripts.load(path, source) {
+                .Some(why) => p.broken.insert(path.clone(), why)
+                .None => {
+                    let _ = p.broken.remove(path) ?? ""
+                    // A fault that this version may have put right.
+                    p.sim.errors.retain { e => !e.starts_with(path) }
+                }
+            }
+        } else if path == p.sim.scene_path && !p.sim.scene_path.is_empty() {
+            p.reload_scene(path)
+        } else if !path.ends_with(".json") && !is_new { p.changed.push(path.clone()) }
+    }
+    any
+}
+
+/// The scene was written by someone else: an editor, or AI. While it plays, what it goes back to changes.
+priv fn Project.reload_scene(mut p: Project, path: str) needs { std.sys.Fs } {
+    let .Some(text) = read_text("${p.root}/$path") else { return }
+    match try { engine.Scene.from_json(text)? } {
+        .Ok(scene) => {
+            let _ = p.broken.remove(path) ?? ""
+            let now = scene.to_json()
+            if now == p.saved { return }
+            p.saved = now.clone()
+            if p.sim.playing {
+                p.before = .Some(now)
+                return
+            }
+            let chosen = p.chosen()
+            p.sim.mark()
+            p.sim.open(move scene)
+            p.choose(chosen)
+        }
+        .Err(e) => p.broken.insert(path.clone(), "$path: ${e.message}")
+    }
+}
+
+priv fn Project.chosen(p: Project) -> str { if p.sim.scene.index_of(p.sim.selected) is .Some(i) { p.sim.scene.entities[i].name.clone() } else { "" } }
+priv fn Project.choose(mut p: Project, name: str) { p.sim.selected = if p.sim.scene.find(name) is .Some(i) { p.sim.scene.entities[i].id } else { 0 } }
+
+/// Writes the scene if it changed and is not playing.
+pub fn Project.save(mut p: Project) needs { std.sys.Fs } fails { Problem } {
+    if p.sim.playing { return }
+    let now = p.sim.scene.to_json()
+    if now == p.saved { return }
+    write_file("${p.root}/${p.sim.scene_path}", now)?
+    p.saved = now
+}
+
+pub fn Project.play(mut p: Project) {
+    if p.sim.playing { return }
+    p.before = .Some(p.sim.scene.to_json())
+    p.start()
+}
+priv fn Project.start(mut p: Project) {
+    p.sim.errors.clear()
+    p.sim.log.clear()
+    p.scripts.reset(mut p.sim)
+    p.sim.play()
+}
+
+/// Goes back to the scene as it was before [[Project.play]].
+pub fn Project.stop(mut p: Project) {
+    let .Some(text) = std.mem.take(mut p.before) else { return }
+    let chosen = p.chosen()
+    if try { engine.Scene.from_json(text)? } is .Ok(scene) {
+        p.sim.open(move scene)
+        p.choose(chosen)
+    }
+}
+
+/// Carries out what scripts asked for. True if the game is to end.
+pub fn Project.obey(mut p: Project) -> bool needs { std.sys.Fs } {
+    let all = std.mem.replace(mut p.sim.commands, [])
+    for (what, arg) in all {
+        match what {
+            "quit" => return true
+            "restart" | "scene" => {
+                if !p.sim.playing { continue }
+                let path = if what == "scene" { arg.clone() } else { p.sim.scene_path.clone() }
+                let before = p.before.clone()
+                let home = p.sim.scene_path.clone()
+                // A restart takes the scene that is being edited, which may not be on disk yet.
+                if what == "restart" && before is .Some(text) {
+                    if try { engine.Scene.from_json(text)? } is .Ok(scene) { p.sim.open(move scene) }
+                } else {
+                    try { p.open_scene(path)? } catch { Problem { message } => {
+                        p.sim.fault(message)
+                        continue
+                    } }
+                    p.sim.scene_path = home
+                }
+                p.before = before
+                p.start()
+            }
+            // The window holds the mouse.
+            "mouse" => p.sim.commands.push((what.clone(), arg.clone()))
+            _ => p.sim.fault("nothing is called $what")
+        }
+    }
+    false
+}
+
+/// A tick of the game, with what the scripts asked for.
+pub fn Project.tick(mut p: Project) -> bool needs { std.sys.Fs } {
+    p.sim.tick(mut p.scripts)
+    p.obey()
+}
+
+/// Everything that is wrong now.
+pub fn Project.problems(p: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, why) in p.broken.entries() { out.push(why.clone()) }
+    out.sort()
+    for e in p.sim.errors { out.push(e.clone()) }
+    out
+}

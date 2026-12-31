@@ -1,0 +1,126 @@
+/// Bloodplay: a game engine written in Blood.
+namespace bloodplay
+
+pub const VERSION: str = "0.1.0"
+
+priv const USAGE: str = "Bloodplay ${VERSION}. A game engine written in Blood.
+
+  bloodplay new DIR                 make a game to start from
+  bloodplay edit [DIR]              open the editor
+  bloodplay play [DIR] [SCENE]      play it in a window
+  bloodplay check [DIR]             find mistakes in scenes and scripts, and play for 2 seconds
+  bloodplay shot DIR OUT.png        a picture, without a window
+      --at SECONDS                  after playing for this long (0 shows the scene unplayed)
+      --keys right:0-1.5,space:0.5  with these keys held
+      --size 1280x720               the width is a multiple of 64
+      --scene PATH                  another scene
+      --editor  --select NAME       the editor, used with the keys: mouse@640/300:0-1,mouse1:0.5
+  bloodplay film DIR OUT.mp4        render the timeline to a video, with sound (needs ffmpeg)
+      --fps 30  --size 1920x1080  --seconds N  --scene PATH
+  bloodplay mcp [DIR]               serve the game to AI over MCP
+  bloodplay docs                    all properties and functions"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, bgpu_window.System, std.Log.Null } { run(std.os.args()) } }
+}
+
+priv fn run(args: [str]) -> u8 needs { Files } {
+    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    try {
+        match command {
+            "new" => make_game(arg(args, 1, "game"))?
+            "edit" => window(arg(args, 1, "."), true, MAIN_SCENE)?
+            "play" => window(arg(args, 1, "."), false, arg(args, 2, MAIN_SCENE))?
+            "check" => return check(arg(args, 1, "."))?
+            "shot" => shot(args)?
+            "film" => film(args)?
+            "mcp" => serve(arg(args, 1, "."))?
+            "docs" => print(reference())
+            "help" | "--help" | "-h" => print(USAGE)
+            "version" | "--version" => print(VERSION)
+            _ => fail Problem { message: "there is no command $command. `bloodplay help` lists them" }
+        }
+        0
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("bloodplay: $message")
+            1
+        }
+    }
+}
+
+priv fn arg(args: [str], i: u64, otherwise: str) -> str { if i < args.len() { args[i].clone() } else { otherwise.clone() } }
+fn print(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
+
+priv fn has(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+fn option(args: [str], name: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+priv fn check(root: str) -> u8 needs { Files } fails { Problem } {
+    let bad: u64 = 0
+    for path in files_of(root) {
+        if !path.starts_with("scenes/") || !path.ends_with(".json") { continue }
+        let p = Project.open(root, path) catch { Problem { message } => {
+            print("wrong  $message")
+            bad += 1
+            continue
+        } }
+        p.play()
+        p.rehearse(2.0, [])
+        for line in p.sim.log { print("log    $line") }
+        let wrong = p.problems()
+        for line in wrong { print("wrong  $line") }
+        bad += wrong.len()
+        if wrong.is_empty() { print("good   $path, played for 2 seconds with ${p.sim.scene.entities.len()} entities") }
+    }
+    if bad == 0 { 0 } else { 1 }
+}
+
+fn size_of(text: str) -> (u64, u64) fails { Problem } {
+    let size: Vec<str> = [s.clone() for s in text.split("x")]
+    let (width, height) = if size.len() == 2 { (std.num.parse_u64(size[0]) ?? 0, std.num.parse_u64(size[1]) ?? 0) } else { (0u64, 0u64) }
+    if width == 0 || height == 0 || width % 64 != 0 || width > 4096 || height > 4096 { fail Problem { message: "the size looks like 1280x720, and the width is a multiple of 64" } }
+    (width, height)
+}
+
+priv fn shot(args: [str]) needs { Files } fails { Problem } {
+    if args.len() < 3 { fail Problem { message: "say which game and where to: bloodplay shot DIR OUT.png" } }
+    let seconds: Option<f64> = try { std.num.parse_f64(option(args, "--at") ?? "0")? }
+    let (width, height) = size_of(option(args, "--size") ?? "1280x720")?
+    let p = Project.open(args[1], option(args, "--scene") ?? MAIN_SCENE)?
+    p.sim.aspect = width.to_f32() / height.to_f32()
+    let at = seconds ?? 0.0
+    let presses = parse_presses(option(args, "--keys") ?? "")?
+    if has(args, "--editor") {
+        let tools = Tools.open(mut p)?
+        if option(args, "--select") is .Some(name) && p.sim.scene.find(name) is .Some(i) { p.sim.selected = p.sim.scene.entities[i].id }
+        p.rehearse_editor(mut tools, at, presses)
+    } else if at > 0.0 {
+        p.play()
+        p.rehearse(at, presses)
+    }
+    let picture = photograph([p.sim.frame()], p.root, width.to_u32(), height.to_u32())?
+    let png = image.png_encode(picture[0]) catch { _ => fail Problem { message: "the picture could not be packed" } }
+    std.sys.Fs.write(args[2], png) catch { _ => fail Problem { message: "${args[2]} could not be written" } }
+    for line in p.sim.log { print("log    $line") }
+    for line in p.problems() { print("wrong  $line") }
+}
+
+/// Draws frames off screen.
+fn photograph(frames: [engine.Frame], root: str, width: u32, height: u32) -> Vec<image.Image> needs { Files } fails { Problem } {
+    let m = Machine.open() catch { bgpu.Error { message, .. } => fail Problem { message: "there is no graphics device: $message" } }
+    defer m.close()
+    let r = render.Renderer.new(m.device, .Rgba8Unorm, root)
+    let out: Vec<image.Image> = []
+    for f in frames {
+        out.push(r.picture_of(m.device, f, width, height) catch { bgpu.Error { message, .. } => fail Problem { message: "drawing failed: $message" } })
+    }
+    for x in r.problems { std.sys.Stdio.eprintln("wrong  $x") }
+    out
+}

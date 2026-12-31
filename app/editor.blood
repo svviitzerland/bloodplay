@@ -1,0 +1,132 @@
+/// The editor is a Lua script. A game can have its own in `editor.lua`; without one, the built-in is used.
+namespace bloodplay
+
+/// Runs the editor in a Lua machine of its own, so that a game cannot break it.
+pub struct Tools {
+    priv scripts: engine.Scripts
+    priv source: str = ""
+}
+
+pub fn Tools.open(mut p: Project) -> Tools needs { std.sys.Fs } fails { Problem } {
+    let scripts = engine.Scripts.new(mut p.sim) catch { engine.Error { message } => fail Problem { message } }
+    let t = Tools { scripts: move scripts }
+    t.look(mut p)
+    p.sim.free_cam = .Some(engine.FreeCam {})
+    p.sim.grid = true
+    t
+}
+
+/// Loads the editor again if its file changed. A version that does not compile leaves the last one running.
+pub fn Tools.look(mut t: Tools, mut p: Project) needs { std.sys.Fs } {
+    let source = read_text("${p.root}/$EDITOR_FILE") ?? EDITOR
+    if source == t.source { return }
+    match t.scripts.load(EDITOR_FILE, source) {
+        .Some(why) => {
+            p.broken.insert(EDITOR_FILE.clone(), why.clone())
+            if t.source.is_empty() { let _ = t.scripts.load(EDITOR_FILE, EDITOR) }
+        }
+        .None => {
+            let _ = p.broken.remove(EDITOR_FILE) ?? ""
+            p.sim.errors.retain { e => !e.starts_with(EDITOR_FILE) }
+        }
+    }
+    t.source = source
+}
+
+/// Lets the editor act and draw, after the game had its turn.
+pub fn Tools.turn(mut t: Tools, mut p: Project) needs { std.sys.Fs, std.sys.Process } {
+    let from = p.sim.commands.len()
+    // What is wrong with files is shown next to what goes wrong in play.
+    let own = p.sim.errors.clone()
+    p.sim.errors = p.problems()
+    let shown = p.sim.errors.len()
+    t.scripts.tool(mut p.sim, EDITOR_FILE)
+    let new = [e.clone() for e in p.sim.errors[std.num.min(shown, p.sim.errors.len())..]]
+    p.sim.errors = own
+    for e in new { p.sim.fault(e) }
+    let asked = p.sim.commands[from..].to_vec()
+    p.sim.commands.truncate(from)
+    for (what, arg) in asked { p.edit(what, arg) }
+}
+
+/// What the editor can ask for, besides setting properties.
+priv fn Project.edit(mut p: Project, what: str, arg: str) needs { std.sys.Fs, std.sys.Process } {
+    match what {
+        "play" => p.play()
+        "stop" => p.stop()
+        "pause" => p.sim.paused = !p.sim.paused
+        "clear" => {
+            p.sim.errors.clear()
+            p.sim.log.clear()
+        }
+        "open" => {
+            p.stop()
+            try { p.save()?; p.open_scene(arg)? } catch { Problem { message } => p.sim.fault(message) }
+        }
+        // Files open in whatever the person uses for them.
+        "reveal" => run_apart(if std.os.target() is .MacOs { "open -t \"$1\"" } else { "xdg-open \"$1\"" }, ["${p.root}/$arg"])
+        "film" => {
+            try { p.save()? } catch { Problem { message } => p.sim.fault(message) }
+            let program = std.sys.Process.self_path() ?? "bloodplay"
+            let open = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+            // If it goes wrong, what went wrong opens instead.
+            run_apart("cd \"$2\" && mkdir -p films && if \"$1\" film . films/film.mp4 --scene \"$3\" >films/film.log 2>&1; then $open films/film.mp4; else $open films/film.log; fi", [program, p.root.clone(), p.sim.scene_path.clone()])
+            p.sim.say("Rendering films/film.mp4. It opens when it is done.")
+        }
+        "new" => p.make(arg) catch { Problem { message } => p.sim.fault(message) }
+        "save" => try { p.save()? } catch { Problem { message } => p.sim.fault(message) }
+        "add" => {
+            p.sim.mark()
+            let e = engine.Entity {}
+            try { e.apply_json(engine.parse_json(arg)?)? } catch { engine.Error { message } => {
+                p.sim.fault(message)
+                return
+            } }
+            if e.name.is_empty() { e.name = "entity" }
+            p.sim.selected = p.sim.spawn(move e)
+        }
+        "copy" => {
+            let .Some(i) = p.sim.scene.index_of(p.sim.selected) else { return }
+            p.sim.mark()
+            let old: view engine.Entity = p.sim.scene.entities[i]
+            let e = engine.Entity {}
+            // Through JSON, so that nothing of the running one comes along.
+            if try { e.apply_json(engine.parse_json(old.to_json())?)? } is .Err(_) { return }
+            e.pos = e.pos.add(math.Vec3.new(1.0, 0.0, 0.0))
+            p.sim.selected = p.sim.spawn(move e)
+        }
+        "delete" => {
+            p.sim.mark()
+            p.sim.destroy(p.sim.selected)
+            p.sim.sweep()
+            if !p.sim.playing { p.sim.gone.clear() }
+            p.sim.selected = 0
+        }
+        _ => p.sim.commands.push((what.clone(), arg.clone()))
+    }
+}
+
+/// Makes a script, for what is selected, or a scene, and opens it.
+priv fn Project.make(mut p: Project, what: str) needs { std.sys.Fs } fails { Problem } {
+    let scene = what == "scene"
+    let n: u64 = 1
+    let path = ""
+    loop {
+        path = if scene { "scenes/scene_$n.json" } else { "scripts/script_$n.lua" }
+        if !p.sim.files.contains(path) && read_text("${p.root}/$path") is .None { break }
+        n += 1
+    }
+    write_file("${p.root}/$path", if scene { NEW_SCENE } else { NEW_SCRIPT })?
+    let _ = p.look()
+    if scene {
+        p.stop()
+        p.save()?
+        p.open_scene(path)?
+    } else if p.sim.scene.index_of(p.sim.selected) is .Some(i) {
+        p.sim.mark()
+        p.sim.scene.entities[i].script = path
+    }
+}
+
+priv const NEW_SCRIPT: str = "-- Runs for each entity that has this script.\nfunction start(self)\nend\n\nfunction update(self, dt)\nend\n"
+priv const NEW_SCENE: str = "{\n  \"settings\": {},\n  \"entities\": [\n    { \"name\": \"camera\", \"camera\": \"persp\", \"pos\": [0, 4, 10], \"rot\": [-18, 0, 0] },\n    { \"name\": \"floor\", \"shape\": \"box\", \"pos\": [0, -0.5, 0], \"scale\": [20, 1, 20], \"color\": \"#b9b4b6\", \"body\": \"static\" }\n  ]\n}\n"

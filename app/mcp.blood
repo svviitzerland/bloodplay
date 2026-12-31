@@ -1,0 +1,205 @@
+/// The game as tools for AI. They change the same files that people do, so an open editor shows each change.
+namespace bloodplay
+
+priv const SCENE_ARG: str = r##""scene":{"type":"string","description":"Path of the scene. scenes/main.json if left out"}"##
+
+priv fn tool(name: str, doc: str, props: str, required: str = "") -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), doc.clone(), mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$props},\"required\":[$required]}")?)
+}
+
+priv fn tools_of_game() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        tool("docs", "Every entity property, scene setting and Lua function. Read this first.", "")?
+        tool("project", "The files of the game, its scenes, and everything that is wrong with them now.", "")?
+        tool("scene_get", "The scene as JSON: settings, and one entity per line with what differs from the defaults.", SCENE_ARG)?
+        tool("entities_set", "Adds entities, or changes those that exist by name. Only the given properties change. Set \"rename\" for a new name.", "$SCENE_ARG,\"entities\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"Like {\\\"name\\\":\\\"box\\\",\\\"shape\\\":\\\"box\\\",\\\"pos\\\":[0,1,0],\\\"body\\\":\\\"dynamic\\\",\\\"vars\\\":{\\\"hp\\\":3}}\"}", "\"entities\"")?
+        tool("entities_remove", "Removes entities by name.", "$SCENE_ARG,\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}", "\"names\"")?
+        tool("settings_set", "Changes scene settings, such as gravity, sun and sky.", "$SCENE_ARG,\"settings\":{\"type\":\"object\"}", "\"settings\"")?
+        tool("timeline_set", "Makes films and cutscenes: keys over time for any property of an entity, and tracks without an entity for cut (camera to look through), caption, fade (0 to 1), sound and call (a global Lua function). Replaces the given tracks; keys [] removes one.", "$SCENE_ARG,\"timeline\":{\"type\":\"object\",\"description\":\"Like {\\\"length\\\":6,\\\"tracks\\\":[{\\\"entity\\\":\\\"camera\\\",\\\"prop\\\":\\\"pos\\\",\\\"keys\\\":[[0,[0,2,9]],[6,[4,2,5],\\\"linear\\\"]]},{\\\"prop\\\":\\\"caption\\\",\\\"keys\\\":[[1,\\\"Hello\\\"],[3,\\\"\\\"]]}]}\"}", "\"timeline\"")?
+        tool("read_file", "Reads a script, scene or other text file of the game.", "\"path\":{\"type\":\"string\"}", "\"path\"")?
+        tool("write_file", "Writes a whole file, such as scripts/enemy.lua, scenes/two.json or editor.lua. Lua and scenes are checked first, and a wrong one is not written.", "\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}", "\"path\",\"text\"")?
+        tool("playtest", "Plays the scene without a window, with keys pressed, and shows pictures of it. Gives the log, errors and where things ended up. Use it after every change. seconds 0 shows the scene unplayed.", "$SCENE_ARG,\"seconds\":{\"type\":\"number\",\"description\":\"How long to play. 2 if left out, at most 60\"},\"keys\":{\"type\":\"string\",\"description\":\"Like right:0-1.5,space:0.5 or mouse@640/360:0-2,mouse1:1. Names as in the docs\"},\"shots\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"Seconds at which to take pictures, at most 4. The end if left out\"},\"camera\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"[x, y, z, pitch, yaw] to look from elsewhere than the camera of the game\"},\"editor\":{\"type\":\"boolean\",\"description\":\"Shows and uses the editor instead of the game, to try out changes to editor.lua. Nothing is saved\"}")?
+    ]
+}
+
+/// Members of the arguments of a call.
+priv struct Args { keys: Vec<str> = [], values: Vec<std.json.Value> = [] }
+priv fn Args.of(raw: str) -> Args fails { Problem } {
+    let v = engine.parse_json(raw) catch { engine.Error { message } => fail Problem { message } }
+    let .Object { keys, values } = move v else { fail Problem { message: "the arguments must be an object" } }
+    let a = Args {}
+    for i in 0..keys.len() { a.keys.push(keys[i].clone()) }
+    for i in 0..values.len() { a.values.push(values[i].clone()) }
+    a
+}
+priv fn Args.text(a: Args, name: str) -> Option<str> {
+    for i in 0..a.keys.len() { if a.keys[i] == name && a.values[i] is .Str { value } { return .Some(value.clone()) } }
+    .None
+}
+priv fn Args.need(a: Args, name: str) -> str fails { Problem } { a.text(name) ?? fail Problem { message: "$name is missing" } }
+priv fn number_of(v: std.json.Value) -> Option<f64> {
+    if v is .Number { value } { let n: Option<f64> = try { std.num.parse_f64(value.text)? }; return n }
+    .None
+}
+priv fn Args.num(a: Args, name: str, otherwise: f64) -> f64 {
+    for i in 0..a.keys.len() { if a.keys[i] == name { return number_of(a.values[i]) ?? otherwise } }
+    otherwise
+}
+priv fn Args.list(a: Args, name: str) -> Vec<std.json.Value> {
+    for i in 0..a.keys.len() { if a.keys[i] == name && a.values[i] is .List { items } { return [items[k].clone() for k in 0..items.len()] } }
+    []
+}
+priv fn Args.nums(a: Args, name: str) -> Vec<f64> { [n for x in a.list(name) if number_of(x) is .Some(n)] }
+
+/// Serves until the client goes away.
+fn serve(root: str) needs { Files } fails { Problem } {
+    try {
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodplay", VERSION.clone()), mcp.Catalog.new(tools: tools_of_game()?)?)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = answer(root, call.name, call.arguments_raw) catch { Problem { message } => mcp.Tool.Result.error(message) }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail Problem { message }
+        mcp.stdio.Error { message, .. } => fail Problem { message }
+    }
+}
+
+/// Each call starts from the files, which may have changed since the last one.
+priv fn answer(root: str, name: str, raw: str) -> mcp.Tool.Result needs { Files } fails { Problem } {
+    let a = Args.of(raw)?
+    let path = a.text("scene") ?? MAIN_SCENE
+    match name {
+        "docs" => mcp.Tool.Result.text(reference())
+        "project" => {
+            let p = Project.open(root)?
+            let out = "Files:\n"
+            for f in files_of(root) { out.push("  $f\n") }
+            let wrong = p.problems()
+            out.push(if wrong.is_empty() { "Nothing is wrong." } else { "Wrong:\n  ${joined(wrong, "\n  ")}" })
+            mcp.Tool.Result.text(out)
+        }
+        "scene_get" => mcp.Tool.Result.text(Project.open(root, path)?.sim.scene.to_json())
+        "entities_set" => {
+            let p = Project.open(root, path)?
+            let (added, changed): (u64, u64) = (0, 0)
+            for v in a.list("entities") {
+                if p.sim.scene.upsert(v) catch { engine.Error { message } => fail Problem { message: "Nothing was changed. $message" } } { added += 1 } else { changed += 1 }
+            }
+            p.save()?
+            mcp.Tool.Result.text("$added added, $changed changed in $path. There are ${p.sim.scene.entities.len()} entities.")
+        }
+        "entities_remove" => {
+            let p = Project.open(root, path)?
+            let n: u64 = 0
+            for v in a.list("names") {
+                let .Str { value } = v else { continue }
+                let .Some(i) = p.sim.scene.find(value) else { fail Problem { message: "Nothing was removed. There is no entity \"$value\"" } }
+                p.sim.destroy(p.sim.scene.entities[i].id)
+                n += 1
+            }
+            p.sim.sweep()
+            p.save()?
+            mcp.Tool.Result.text("$n removed from $path.")
+        }
+        "settings_set" => {
+            let p = Project.open(root, path)?
+            for i in 0..a.keys.len() {
+                if a.keys[i] != "settings" { continue }
+                let .Object { keys, values } = a.values[i] else { fail Problem { message: "settings must be an object" } }
+                try { for j in 0..keys.len() { p.sim.scene.settings.set(keys[j], engine.val_of_json(keys[j], values[j])?)? } } catch { engine.Error { message } => fail Problem { message: "Nothing was changed. $message" } }
+            }
+            p.save()?
+            mcp.Tool.Result.text("The settings of $path are changed.")
+        }
+        "timeline_set" => {
+            let p = Project.open(root, path)?
+            for i in 0..a.keys.len() {
+                if a.keys[i] == "timeline" { p.sim.scene.timeline.apply_json(a.values[i]) catch { engine.Error { message } => fail Problem { message: "Nothing was changed. $message" } } }
+            }
+            for t in p.sim.scene.timeline.tracks {
+                if !t.entity.is_empty() && p.sim.scene.find(t.entity) is .None { fail Problem { message: "Nothing was changed. There is no entity \"${t.entity}\"" } }
+            }
+            p.save()?
+            mcp.Tool.Result.text("The timeline of $path has ${p.sim.scene.timeline.tracks.len()} tracks and is ${engine.num_text(p.sim.scene.timeline.length)} seconds long.")
+        }
+        "read_file" => {
+            let file = a.need("path")?
+            if !safe_path(file) { fail Problem { message: "$file is not a path inside of the game" } }
+            mcp.Tool.Result.text(read_text("$root/$file") ?? fail Problem { message: "there is no text file $file" })
+        }
+        "write_file" => {
+            let (file, text) = (a.need("path")?, a.need("text")?)
+            if !safe_path(file) { fail Problem { message: "$file is not a path inside of the game" } }
+            if file.ends_with(".lua") {
+                let sim = engine.Sim.new()
+                let scripts = engine.Scripts.new(mut sim) catch { engine.Error { message } => fail Problem { message } }
+                if scripts.load(file, text) is .Some(why) { fail Problem { message: "Not written. $why" } }
+            }
+            if file.starts_with("scenes/") && file.ends_with(".json") {
+                let _ = engine.Scene.from_json(text) catch { engine.Error { message } => fail Problem { message: "Not written. $message" } }
+            }
+            write_file("$root/$file", text)?
+            mcp.Tool.Result.text("$file is written.")
+        }
+        "playtest" => playtest(root, path, a)?
+        _ => fail Problem { message: "there is no tool $name" }
+    }
+}
+
+priv fn playtest(root: str, path: str, a: Args) -> mcp.Tool.Result needs { Files } fails { Problem } {
+    let p = Project.open(root, path)?
+    let seconds = std.f64.clamp(a.num("seconds", 2.0), 0.0, 60.0)
+    let presses = parse_presses(a.text("keys") ?? "")?
+    let shots = a.nums("shots")
+    if shots.is_empty() { shots.push(seconds) }
+    shots.sort()
+    shots.truncate(4)
+    let eye = a.nums("camera")
+    if eye.len() == 5 { p.sim.free_cam = .Some(engine.FreeCam { pos: math.Vec3.new(eye[0].to_f32(), eye[1].to_f32(), eye[2].to_f32()), pitch: eye[3].to_f32(), yaw: eye[4].to_f32() }) }
+    let frames: Vec<engine.Frame> = []
+    for i in 0..a.keys.len() {
+        if a.keys[i] != "editor" || !(a.values[i] is .Bool { value } && value) { continue }
+        let tools = Tools.open(mut p)?
+        p.rehearse_editor(mut tools, seconds, presses)
+        return with_pictures("Used the editor for $seconds seconds.\n${joined(p.problems(), "\n")}", root, [p.sim.frame()])?
+    }
+    if seconds > 0.0 { p.play() }
+    for t in shots {
+        p.rehearse(std.f64.min(t, seconds) - p.sim.time, presses)
+        frames.push(p.sim.frame())
+    }
+    p.rehearse(seconds - p.sim.time, presses)
+
+    let out = "Played $path for ${engine.num_text(p.sim.time)} seconds.\n"
+    let wrong = p.problems()
+    if wrong.is_empty() { out.push("No errors.\n") } else { out.push("Errors:\n  ${joined(wrong, "\n  ")}\n") }
+    if !p.sim.log.is_empty() {
+        out.push("Log:\n")
+        for line in p.sim.log[..std.num.min(p.sim.log.len(), 60)] { out.push("  $line\n") }
+    }
+    out.push("Where things are now (name, pos):\n")
+    let n: u64 = 0
+    for e in p.sim.scene.entities {
+        if e.dead || e.body == 1 { continue }
+        n += 1
+        if n > 60 { break }
+        out.push("  ${e.name}  ${tenth(e.pos.x)} ${tenth(e.pos.y)} ${tenth(e.pos.z)}\n")
+    }
+    with_pictures(out, root, frames)?
+}
+priv fn with_pictures(text: str, root: str, frames: [engine.Frame]) -> mcp.Tool.Result needs { Files } fails { Problem } {
+    let result = mcp.Tool.Result.text(text.clone())
+    for picture in photograph(frames, root, 960, 540)? {
+        let png = image.png_encode(picture) catch { _ => fail Problem { message: "the picture could not be packed" } }
+        result.content.push(.Image { data_base64: std.enc.base64_str(png, .Standard), mime_type: "image/png" })
+    }
+    result
+}
+priv fn tenth(x: f32) -> str { engine.num_text(std.f64.round(x.to_f64() * 100.0) / 100.0) }

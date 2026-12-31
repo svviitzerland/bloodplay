@@ -1,0 +1,8 @@
+/// Bloodplay. `vendor/bgpu` is a Git submodule: only packages of a workspace may talk to the graphics driver.
+Workspace {
+    members: [
+        "engine", "render", "app", "tools/fontbake",
+        "vendor/bgpu/pkg/bgpu", "vendor/bgpu/pkg/bgpu-core", "vendor/bgpu/pkg/bgpu-d3d12", "vendor/bgpu/pkg/bgpu-gl", "vendor/bgpu/pkg/bgpu-hal",
+        "vendor/bgpu/pkg/bgpu-metal", "vendor/bgpu/pkg/bgpu-types", "vendor/bgpu/pkg/bgpu-vk", "vendor/bgpu/pkg/bgpu-window", "vendor/bgpu/pkg/bnaga",
+    ]
+}

@@ -1,0 +1,8 @@
+/// `fontbake`: turns a TrueType font into the distance field atlas in `engine/font_data.blood`.
+Package {
+    name: "fontbake"
+    version: "0.1.0"
+    entry: "fontbake.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "text.font", source: .Blood }]
+}

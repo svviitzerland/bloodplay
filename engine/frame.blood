@@ -1,0 +1,176 @@
+/// What a scene looks like at one moment, as plain numbers for a renderer.
+namespace engine
+
+/// Instances that share a mesh and a texture. `mesh` is `#1` and so on for the built-in shapes, or the path of a file.
+pub struct Batch { pub mesh: str, pub texture: str, pub first: u32, pub count: u32, pub blend: bool }
+
+/// Numbers of each instance: three rows of the matrix, color, material (metal, rough, glow, tile), flags (unlit, casts no shadow).
+pub const INSTANCE_FLOATS: u64 = 24
+pub const MAX_LIGHTS: u64 = 32
+
+@derive(Copy) pub struct View { pub matrix: math.Mat4, pub inverse: math.Mat4, pub eye: math.Vec3, pub forward: math.Vec3, pub ortho: bool, pub height: f32 }
+
+pub struct Frame {
+    pub view: View
+    pub settings: Settings
+    /// From the world to the shadow map.
+    pub sun_matrix: math.Mat4
+    pub instances: Vec<f32> = []
+    pub batches: Vec<Batch> = []
+    /// Position and range, then color and nothing, for each light.
+    pub lights: Vec<f32> = []
+    pub ui: Vec<f32> = []
+    pub grid: bool = false
+    pub time: f32 = 0.0
+}
+
+/// The view of the scene's camera, or of the editor.
+pub fn Sim.view(s: Sim) -> View {
+    if s.free_cam is .Some(c) { return make_view(c.pos, quat_of(math.Vec3.new(c.pitch, c.yaw, 0.0)), false, c.fov, s.aspect) }
+    for i in 0..s.scene.entities.len() {
+        let e: view Entity = s.scene.entities[i]
+        if e.camera == 0 || e.dead || (!s.cut.is_empty() && e.name != s.cut) || (s.cut.is_empty() && !e.visible) { continue }
+        let m = s.scene.world_matrix(i)
+        let q = if e.parent.is_empty() { e.quat } else { rotation_of(m) }
+        let eye = math.Vec3.new(m.w_axis.x, m.w_axis.y, m.w_axis.z)
+        if s.shake > 0.0 {
+            let t = s.time.to_f32()
+            eye = eye.add(math.Vec3.new(std.f32.sin(t * 71.0), std.f32.sin(t * 83.0 + 1.0), 0.0).scale(s.shake * 0.3))
+        }
+        return make_view(eye, q, e.camera == 2, e.fov, s.aspect)
+    }
+    // A scene without a camera is seen from where the editor starts.
+    let c = FreeCam {}
+    make_view(c.pos, quat_of(math.Vec3.new(c.pitch, c.yaw, 0.0)), false, c.fov, s.aspect)
+}
+
+priv fn rotation_of(m: math.Mat4) -> math.Quat {
+    let z = math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z).normalize_or_zero()
+    // A camera has no use for roll.
+    quat_of(math.Vec3.new(std.f32.asin(std.f32.clamp(-z.y, -1.0, 1.0)) / DEG, std.f32.atan2(z.x, z.z) / DEG, 0.0))
+}
+
+priv fn make_view(eye: math.Vec3, q: math.Quat, ortho: bool, fov: f32, aspect: f32) -> View {
+    let forward = q.mul_vec3(math.Vec3.new(0.0, 0.0, -1.0))
+    let up = q.mul_vec3(math.Vec3.Y)
+    let look = math.Mat4.look_to_rh(eye, forward, up)
+    let project = if ortho {
+        let h = fov * 0.5
+        math.Mat4.orthographic_rh_zo(-h * aspect, h * aspect, -h, h, 0.1, 500.0)
+    } else { math.Mat4.perspective_rh_zo(std.f32.clamp(fov, 1.0, 170.0) * DEG, aspect, 0.05, 1000.0) }
+    let matrix = project.mul(look)
+    View { matrix, inverse: matrix.try_inverse() ?? math.Mat4.IDENTITY, eye, forward, ortho, height: fov }
+}
+
+/// Where a point of the world is on the screen, or `.None` behind the camera.
+pub fn Sim.project(s: Sim, p: math.Vec3) -> Option<Point> {
+    let c = s.view().matrix.mul_vec4(p.extend(1.0))
+    if c.w <= 0.001 { return .None }
+    .Some(Point { x: (c.x / c.w * 0.5 + 0.5) * UI_HEIGHT * s.aspect, y: (0.5 - c.y / c.w * 0.5) * UI_HEIGHT })
+}
+
+priv fn unproject(m: math.Mat4, x: f32, y: f32, z: f32) -> math.Vec3 {
+    let p = m.mul_vec4(math.Vec4 { x, y, z, w: 1.0 })
+    math.Vec3.new(p.x / p.w, p.y / p.w, p.z / p.w)
+}
+
+/// From the camera through a point of the screen: where it starts, and its direction.
+pub fn Sim.screen_ray(s: Sim, x: f32, y: f32) -> (math.Vec3, math.Vec3) {
+    let v = s.view()
+    let (cx, cy) = (x / (UI_HEIGHT * s.aspect) * 2.0 - 1.0, 1.0 - y / UI_HEIGHT * 2.0)
+    let near = unproject(v.inverse, cx, cy, 0.0)
+    let dir = unproject(v.inverse, cx, cy, 0.9).sub(near).normalize_or_zero()
+    (near, dir)
+}
+
+priv struct Bucket { mesh: str, texture: str, blend: bool, data: Vec<f32> = [] }
+
+priv fn push_instance(mut out: Vec<f32>, m: math.Mat4, c: math.Vec3, alpha: f32, material: (f32, f32, f32, f32), unlit: bool, ghost: bool) {
+    let l = to_linear(c)
+    for x in [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z] { out.push(x) }
+    for x in [l.x, l.y, l.z, alpha, material.0, material.1, material.2, material.3] { out.push(x) }
+    for x in [if unlit { 1.0f32 } else { 0.0f32 }, if ghost { 1.0f32 } else { 0.0f32 }, 0.0, 0.0] { out.push(x) }
+}
+
+/// Everything to draw now.
+pub fn Sim.frame(s: Sim) -> Frame {
+    let view_ = s.view()
+    let settings = s.scene.settings.clone()
+    let buckets: Vec<Bucket> = []
+    let places: Map<str, u64> = Map.new()
+    let lights: Vec<(f32, u64)> = []
+    // Those that let light through go last, the farthest first.
+    let clear: Vec<(f32, u64)> = []
+    for i in 0..s.scene.entities.len() {
+        let e: view Entity = s.scene.entities[i]
+        if e.dead || !e.visible { continue }
+        if e.light > 0.0 { lights.push((e.pos.distance_sq(view_.eye), i)) }
+        if e.shape == 0 || (e.shape == 8 && e.mesh.is_empty()) { continue }
+        // Pictures have clear parts of their own.
+        if e.alpha < 1.0 || e.shape == 7 {
+            clear.push((e.pos.sub(view_.eye).dot(view_.forward), i))
+            continue
+        }
+        let mesh = if e.shape == 8 { e.mesh.clone() } else { "#${e.shape}" }
+        let key = "$mesh|${e.texture}"
+        let at = if places.get_view(key) is .Some(k) { k.clone() } else {
+            buckets.push(Bucket { mesh: mesh.clone(), texture: e.texture.clone(), blend: false })
+            places.insert(key, buckets.len() - 1)
+            buckets.len() - 1
+        }
+        push_instance(mut buckets[at].data, s.scene.world_matrix(i), e.color, e.alpha, (e.metal, e.rough, e.glow, e.tile), e.unlit, false)
+    }
+    if !s.particles.is_empty() {
+        let b = Bucket { mesh: "#1", texture: "", blend: false }
+        for p in s.particles {
+            let left = 1.0 - p.age / p.life
+            let q = math.Quat.from_rotation_y(p.age * 9.0).mul(math.Quat.from_rotation_x(p.age * 7.0))
+            push_instance(mut b.data, math.Mat4.from_scale_rotation_translation(math.Vec3.splat(p.size * left), q, p.pos), p.color, 1.0, (0.0, 1.0, 2.5, 1.0), true, true)
+        }
+        buckets.push(move b)
+    }
+    clear.sort_by({ (a: (f32, u64), b: (f32, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } })
+    for (_, i) in clear {
+        let e: view Entity = s.scene.entities[i]
+        let b = Bucket { mesh: if e.shape == 8 { e.mesh.clone() } else { "#${e.shape}" }, texture: e.texture.clone(), blend: true }
+        push_instance(mut b.data, s.scene.world_matrix(i), e.color, e.alpha, (e.metal, e.rough, e.glow, e.tile), e.unlit, e.alpha < 0.5)
+        buckets.push(move b)
+    }
+    let out = Frame { view: view_, sun_matrix: sun_matrix(view_, settings.sun), settings, ui: s.ui.data.clone(), grid: s.grid, time: s.time.to_f32() }
+    for b in buckets {
+        let first = (out.instances.len() / INSTANCE_FLOATS).to_u32()
+        let count = (b.data.len() / INSTANCE_FLOATS).to_u32()
+        out.instances.append_copy(b.data)
+        // Neighbours that look the same are one draw.
+        if out.batches.len() > 0 {
+            let last = out.batches.len() - 1
+            if out.batches[last].blend == b.blend && out.batches[last].mesh == b.mesh && out.batches[last].texture == b.texture {
+                out.batches[last].count += count
+                continue
+            }
+        }
+        out.batches.push(Batch { mesh: b.mesh.clone(), texture: b.texture.clone(), first, count, blend: b.blend })
+    }
+    lights.sort_by({ (a: (f32, u64), b: (f32, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    for n in 0..std.num.min(lights.len(), MAX_LIGHTS) {
+        let i = lights[n].1
+        let e: view Entity = s.scene.entities[i]
+        let m = s.scene.world_matrix(i)
+        let c = to_linear(e.color).scale(e.light)
+        for x in [m.w_axis.x, m.w_axis.y, m.w_axis.z, e.range, c.x, c.y, c.z, 0.0] { out.lights.push(x) }
+    }
+    out
+}
+
+/// Sunlight has no place, so its map follows what the camera looks at, in whole texels so that edges do not crawl.
+priv fn sun_matrix(v: View, sun: math.Vec3) -> math.Mat4 {
+    let dir = if sun.length_sq() > 0.0 { sun.normalize_or_zero() } else { math.Vec3.Y }
+    let reach: f32 = if v.ortho { std.f32.max(v.height * 1.2, 5.0) } else { 32.0 }
+    let center = v.eye.add(v.forward.scale(if v.ortho { 10.0 } else { reach * 0.6 }))
+    let up = if std.f32.abs(dir.y) > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let look = math.Mat4.look_to_rh(math.Vec3.ZERO, dir.neg(), up)
+    let texel = 2.0 * reach / 2048.0
+    let c = look.transform_point3(center)
+    let (cx, cy) = (std.f32.floor(c.x / texel) * texel, std.f32.floor(c.y / texel) * texel)
+    math.Mat4.orthographic_rh_zo(cx - reach, cx + reach, cy - reach, cy + reach, -c.z - 120.0, -c.z + 120.0).mul(look)
+}
